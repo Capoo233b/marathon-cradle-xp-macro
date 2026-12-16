@@ -1,0 +1,16 @@
+# Python 缓存与打包中间文件
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.spec
+
+# 个人本地配置与截屏样本（避免泄露个人屏幕坐标）
+config.json
+*.ppm
+*.log
+.venv/
+venv/
+.DS_Store
+Thumbs.db
