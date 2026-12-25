@@ -2,24 +2,27 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 import random
 import threading
 import time
 from typing import Callable, Optional, Protocol, Tuple
 
-from config import MacroConfig
+from config import MacroConfig, TWO_POINT_MODES
+from macro_record import MacroRecorder, RecordingDriver, RoundMacro
 from vision import (
     RGBImage,
     capture_screen_region,
     find_template_matches,
     images_nearly_identical,
+    has_queue_marker,
     ocr_vault_capacity,
 )
 
 
 class InputDriverProtocol(Protocol):
+    def get_game_client(self, keyword: str) -> Tuple[int, int, int, int]: ...
     def get_cursor_pos(self) -> Tuple[int, int]: ...
     def get_foreground_window_title(self) -> str: ...
     def move_mouse(self, x: int, y: int, duration: float = 0.06) -> None: ...
@@ -73,6 +76,8 @@ class MacroEngine:
         self._worker: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self.stats = RunStats()
+        self._client: Optional[Tuple[int, int, int, int]] = None
+        self._recorder: Optional[MacroRecorder] = None
 
     @property
     def is_running(self) -> bool:
@@ -91,12 +96,23 @@ class MacroEngine:
             if errors:
                 return False, "配置不完整：\n- " + "\n- ".join(errors)
 
+            self._client = None
+            if config.mode == "queue_test":
+                config = replace(config, rounds=1, require_window_focus=True)
+                try:
+                    tpl = RGBImage.load_ppm(config.resolve_template_path(self._base_dir))
+                    _, _, w, h = config.get_search_rect()
+                    if not (8 <= tpl.width <= w and 8 <= tpl.height <= h):
+                        return False, "请按当前窗口大小重新截取样本和识图区"
+                except (ValueError, OSError) as exc:
+                    return False, f"无法读取样本图：{exc}"
             self._stop_event.clear()
             self._pause_event.clear()
+            total_rounds = len(config.round_targets) if config.round_targets else config.rounds
             self.stats = RunStats(
                 state="running",
                 current_round=0,
-                total_rounds=config.rounds,
+                total_rounds=total_rounds,
                 bought_count=0,
                 converted_count=0,
                 estimated_xp=0,
@@ -185,7 +201,10 @@ class MacroEngine:
                 raise _StopRequested()
             time.sleep(0.05)
 
-        if cfg.require_window_focus and cfg.window_title_keyword.strip():
+        if self._client is not None:
+            if self.driver.get_game_client(cfg.window_title_keyword) != self._client:
+                raise ValueError("游戏窗口移动或尺寸改变，已停止。请重新启动或校准")
+        elif cfg.require_window_focus and cfg.window_title_keyword.strip():
             kw = cfg.window_title_keyword.strip().lower()
             warned = False
             while True:
@@ -209,7 +228,10 @@ class MacroEngine:
                     )
                 time.sleep(0.2)
 
-    def _sleep(self, seconds: float, cfg: MacroConfig) -> None:
+    def _sleep(self, seconds: float, cfg: MacroConfig, tag: str = "") -> None:
+        rec = self._recorder
+        if rec is not None and seconds > 0:
+            rec.record("wait", float(seconds), tag)
         end_time = time.monotonic() + max(0.0, seconds)
         while True:
             self._check_safety(cfg)
@@ -218,44 +240,67 @@ class MacroEngine:
                 return
             time.sleep(min(0.025, remaining))
 
-    def _move(self, x: int, y: int, cfg: MacroConfig) -> None:
+    def _move(self, x: int, y: int, cfg: MacroConfig, fast: bool = False) -> None:
         self._check_safety(cfg)
-        self.driver.move_mouse(x, y, duration=cfg.mouse_move_duration_sec)
+        self.driver.move_mouse(x, y, duration=0.0 if fast else cfg.mouse_move_duration_sec)
 
-    def _click_or_hold_mouse(self, x: int, y: int, hold_sec: float, cfg: MacroConfig, label: str) -> None:
-        self._move(x, y, cfg)
-        self._sleep(0.03, cfg)
+    @staticmethod
+    def _fast_hold(hold_sec: float, cfg: MacroConfig, floor: float) -> float:
+        """急速操作下的按压时长：短按压到下限，长按（>=0.4s，如 Ctrl+长按购买）保留原时长。"""
+        if hold_sec >= 0.4:
+            return hold_sec
+        speed = max(1.0, min(8.0, float(getattr(cfg, "replay_speed", 4.0) or 4.0)))
+        return max(floor, hold_sec / speed)
+
+    def _click_or_hold_mouse(
+        self,
+        x: int,
+        y: int,
+        hold_sec: float,
+        cfg: MacroConfig,
+        label: str,
+        button: str = "left",
+        fast: bool = False,
+    ) -> None:
+        self._move(x, y, cfg, fast=fast)
+        self._sleep(0.015 if fast else 0.03, cfg)
         if cfg.dry_run:
-            self._log(f"[预演] 鼠标左键({hold_sec:.2f}s) → {label} ({x}, {y})")
+            self._log(f"[预演] 鼠标 {button}({hold_sec:.2f}s) → {label} ({x}, {y})")
             self._sleep(max(0.04, min(hold_sec, 0.25)), cfg)
             return
-        self.driver.mouse_down("left")
+        self.driver.mouse_down(button)
         try:
-            self._sleep(max(0.03, hold_sec), cfg)
+            hold = self._fast_hold(hold_sec, cfg, 0.02) if fast else max(0.03, hold_sec)
+            self._sleep(hold, cfg)
         finally:
-            self.driver.mouse_up("left")
+            self.driver.mouse_up(button)
 
-    def _ctrl_hold_mouse(self, x: int, y: int, hold_sec: float, cfg: MacroConfig, label: str) -> None:
+    def _ctrl_hold_mouse(
+        self, x: int, y: int, hold_sec: float, cfg: MacroConfig, label: str, fast: bool = False
+    ) -> None:
         """按住左 Ctrl + 长按鼠标左键（游戏内「购买并放入保险库」默认操作）。"""
-        self._move(x, y, cfg)
-        self._sleep(0.04, cfg)
+        self._move(x, y, cfg, fast=fast)
+        self._sleep(0.015 if fast else 0.04, cfg)
         if cfg.dry_run:
             self._log(f"[预演] 按住 Ctrl + 左键长按({hold_sec:.2f}s) → {label} ({x}, {y})")
             self._sleep(max(0.06, min(hold_sec, 0.25)), cfg)
             return
         self.driver.key_down("lctrl")
         try:
-            self._sleep(0.05, cfg)
+            self._sleep(0.022 if fast else 0.05, cfg)
             self.driver.mouse_down("left")
             try:
-                self._sleep(max(0.08, hold_sec), cfg)
+                hold = self._fast_hold(hold_sec, cfg, 0.02) if fast else max(0.08, hold_sec)
+                self._sleep(hold, cfg)
             finally:
                 self.driver.mouse_up("left")
-            self._sleep(0.04, cfg)
+            self._sleep(0.022 if fast else 0.04, cfg)
         finally:
             self.driver.key_up("lctrl")
 
-    def _press_or_hold_key(self, key_name: str, hold_sec: float, cfg: MacroConfig, label: str) -> None:
+    def _press_or_hold_key(
+        self, key_name: str, hold_sec: float, cfg: MacroConfig, label: str, fast: bool = False
+    ) -> None:
         self._check_safety(cfg)
         if cfg.dry_run:
             self._log(f"[预演] 按键 [{key_name.upper()}] ({hold_sec:.2f}s) → {label}")
@@ -263,7 +308,8 @@ class MacroEngine:
             return
         self.driver.key_down(key_name)
         try:
-            self._sleep(max(0.03, hold_sec), cfg)
+            hold = self._fast_hold(hold_sec, cfg, 0.022) if fast else max(0.03, hold_sec)
+            self._sleep(hold, cfg)
         finally:
             self.driver.key_up(key_name)
 
@@ -276,51 +322,31 @@ class MacroEngine:
         label: str,
         step_delay: float = 0.02,
     ) -> None:
-        self._move(x, y, cfg)
-        self._sleep(0.04, cfg)
+        self._check_safety(cfg)
+        if self.driver.get_cursor_pos() != (x, y):
+            self._move(x, y, cfg)
+            self._sleep(0.04, cfg)
         if cfg.dry_run:
             self._log(f"[预演] 滚轮滚动 ({notches:+d} 格) → {label}")
             self._sleep(0.12, cfg)
             return
         self.driver.scroll_wheel(notches, step_delay=step_delay)
-        self._sleep(0.18, cfg)
-
-    def _scroll_to_exact_top(
-        self,
-        center_x: int,
-        center_y: int,
-        park_x: int,
-        park_y: int,
-        rx: int,
-        ry: int,
-        rw: int,
-        rh: int,
-        cfg: MacroConfig,
-    ) -> None:
-        """分段快速上滚并自动检测触顶，确保满仓 448 格也能 100% 回到武器列表最顶端第 1 排。"""
-        if cfg.dry_run:
-            self._scroll_vault(center_x, center_y, 24, cfg, "回到武器最顶部", step_delay=0.01)
-            return
-        burst = max(16, cfg.vault_scroll_down_notches)
-        prev_img: Optional[RGBImage] = None
-        for _ in range(5):
-            self._check_safety(cfg)
-            self._scroll_vault(center_x, center_y, burst, cfg, "快速回顶", step_delay=0.008)
-            self._move(park_x, park_y, cfg)
-            self._sleep(0.10, cfg)
-            cur_img = self._capture_fn(rx, ry, rw, rh)
-            if prev_img is not None and images_nearly_identical(prev_img, cur_img):
-                break
-            prev_img = cur_img
+        self._sleep(cfg.scroll_settle_ms / 1000, cfg, "scroll")
 
     def _run_loop(self, cfg: MacroConfig, countdown_sec: float) -> None:
         try:
+            targets = (
+                [max(1, int(t)) for t in cfg.round_targets]
+                if cfg.round_targets
+                else [cfg.effective_items_per_round()] * max(1, int(cfg.rounds))
+            )
+            total_rounds = len(targets)
             mode_label = {
+                "queue_test": "仅入队测试（不会转化）",
                 "full": "完整循环（军械库购买 → 武器分类识图转化）",
                 "buy_only": "仅军械库批量购买",
                 "convert_only": "仅保险库武器分类识图转化",
             }.get(cfg.mode, cfg.mode)
-            target_buy = cfg.effective_items_per_round()
             dry_prefix = "【预演模式-不实际按键】" if cfg.dry_run else ""
             auto_tag = (
                 f"（自动按空位算满：{cfg.vault_used_slots}/{cfg.vault_total_slots}，预留{cfg.vault_reserve_slots}格）"
@@ -328,8 +354,15 @@ class MacroEngine:
                 else ""
             )
             self._log(
-                f"🚀 {dry_prefix}启动模式：{mode_label} | 共 {cfg.rounds} 轮，每轮目标 {target_buy} 件{auto_tag} | 每批满载转化={cfg.effective_convert_batch_size()}件"
+                f"🚀 {dry_prefix}启动模式：{mode_label} | 共 {total_rounds} 轮，"
+                f"首轮目标 {targets[0]} 件{auto_tag}"
+                + (f" | 各轮 {targets}" if total_rounds > 1 else "")
             )
+            if total_rounds > 1 and not cfg.dry_run:
+                self._log(
+                    f"⚡ 首轮完整执行并录制操作，第 2~{total_rounds} 轮直接极速回放"
+                    f"（{max(1.0, float(cfg.replay_speed or 4.0)):g}×，跳过识图/OCR）"
+                )
 
             if countdown_sec > 0:
                 steps = max(1, int(round(countdown_sec)))
@@ -343,17 +376,31 @@ class MacroEngine:
                             raise _StopRequested()
                         time.sleep(0.03)
 
-            for r in range(1, cfg.rounds + 1):
+            if cfg.uses_client_points():
+                self._client = self.driver.get_game_client(cfg.window_title_keyword)
+                cfg = cfg.for_window(self._client)
+            if cfg.mode == "queue_test":
+                self.stats.current_round = 1
+                self._queue_test(cfg, targets[0])
+                return
+
+            recorded_macro: Optional[RoundMacro] = None
+            for r in range(1, total_rounds + 1):
                 self._check_safety(cfg)
                 self.stats.current_round = r
                 self._emit_stats()
-                self._log(f"========== 第 {r}/{cfg.rounds} 轮 ==========")
+                target = targets[r - 1]
+                self._log(f"========== 第 {r}/{total_rounds} 轮（目标 {target} 件） ==========")
 
-                if cfg.mode in ("full", "buy_only"):
-                    self._phase_buy(cfg, r)
-
-                if cfg.mode in ("full", "convert_only"):
-                    self._phase_convert(cfg, r)
+                if r == 1:
+                    if total_rounds > 1 and not cfg.dry_run:
+                        recorded_macro = self._record_round(cfg, r, target)
+                    else:
+                        self._run_round(cfg, r, target)
+                elif recorded_macro is not None:
+                    self._replay_round(recorded_macro, cfg, r, target)
+                else:
+                    self._run_round(cfg, r, target)
 
             self.stats.phase_text = (
                 f"全部完成！共购买 {self.stats.bought_count} 件，转化 {self.stats.converted_count} 件"
@@ -371,8 +418,140 @@ class MacroEngine:
             self.stats.state = "idle"
             self._emit_stats()
 
-    def _phase_buy(self, cfg: MacroConfig, round_idx: int) -> None:
-        if cfg.mode == "full":
+    def _run_round(self, cfg: MacroConfig, round_idx: int, target: int) -> None:
+        if cfg.mode in ("full", "buy_only"):
+            self._phase_buy(cfg, round_idx, target)
+        if cfg.mode in ("full", "convert_only"):
+            self._phase_convert(cfg, round_idx, target)
+
+    def _rec_begin(self, kind: str) -> None:
+        if self._recorder is not None:
+            self._recorder.begin_block(kind)
+
+    def _rec_end(self, kind: str) -> None:
+        if self._recorder is not None:
+            self._recorder.end_block(kind)
+
+    def _record_round(self, cfg: MacroConfig, round_idx: int, target: int) -> RoundMacro:
+        """首轮：完整流程照常执行，同时在驱动层记录全部输入与等待。"""
+        before_bought = self.stats.bought_count
+        before_converted = self.stats.converted_count
+        recorder = MacroRecorder()
+        proxy = RecordingDriver(self.driver, recorder)
+        self._recorder = recorder
+        self.driver = proxy
+        try:
+            self._run_round(cfg, round_idx, target)
+            macro = recorder.finish()
+        finally:
+            self.driver = proxy.inner
+            self._recorder = None
+        macro.recorded_bought = self.stats.bought_count - before_bought
+        macro.recorded_converted = self.stats.converted_count - before_converted
+        self._log(
+            f"⏺ 首轮录制完成：{len(macro.ops)} 个动作 / {len(macro.buy_ranges)} 个购买块，"
+            f"第 2 轮起直接极速回放"
+        )
+        return macro
+
+    @staticmethod
+    def _pop_down(stack: list, kind: str, name: str) -> None:
+        for i in range(len(stack) - 1, -1, -1):
+            if stack[i][0] == kind and stack[i][1] == name:
+                stack.pop(i)
+                return
+
+    def _replay_round(self, macro: RoundMacro, cfg: MacroConfig, round_idx: int, target: int) -> None:
+        """后续轮：跳过识图/OCR，直接按倍速回放首轮录制的动作。
+
+        安全间隔（可调）：
+        - 界面切换类等待（军械库/保险库/分类/转化器开关/转化后）使用 replay_ui_delay_sec；
+        - 滚动后的等待使用 replay_scroll_settle_sec，滚轮每格间隔使用 replay_scroll_step_sec；
+        - 购买与 C 选中不设固定间隔，只按倍速压缩并保留极短输入下限。
+        """
+        speed = max(1.0, min(8.0, float(getattr(cfg, "replay_speed", 4.0) or 4.0)))
+        ui_delay = max(0.0, float(getattr(cfg, "replay_ui_delay_sec", 0.30)))
+        scroll_settle = max(0.0, float(getattr(cfg, "replay_scroll_settle_sec", 0.18)))
+        scroll_step = max(0.0, float(getattr(cfg, "replay_scroll_step_sec", 0.008)))
+        recorded_buys = len(macro.buy_ranges)
+        if cfg.mode in ("full", "buy_only"):
+            effective_buy = max(0, min(int(target), recorded_buys))
+        else:
+            effective_buy = 0
+        if cfg.mode == "full" and effective_buy != target:
+            self._log(f"⚠ 录制中只有 {recorded_buys} 个购买动作，本轮按 {effective_buy} 件回放")
+        convert_inc = (
+            effective_buy
+            if cfg.mode == "full"
+            else (macro.recorded_converted if cfg.mode == "convert_only" else 0)
+        )
+        self._log(
+            f"⚡ 第 {round_idx}/{self.stats.total_rounds} 轮：极速回放录制流程"
+            f"（{speed:g}×，跳过识图/OCR，目标 {effective_buy or target} 件）"
+        )
+        self.stats.phase_text = f"第 {round_idx} 轮（极速回放）：启动..."
+        self._emit_stats()
+
+        down_stack: list = []
+        last_buy = -1
+        convert_done = False
+        for idx, op, buy_idx in macro.iter_for_buy(effective_buy):
+            self._check_safety(cfg)
+            if buy_idx is not None and buy_idx != last_buy:
+                last_buy = buy_idx
+                self.stats.bought_count += 1
+                self.stats.phase_text = (
+                    f"第 {round_idx} 轮（极速回放）：购买 {buy_idx + 1}/{max(1, effective_buy)}"
+                )
+                self._emit_stats()
+            if idx in macro.convert_starts and not convert_done and convert_inc > 0:
+                convert_done = True
+                self.stats.converted_count += convert_inc
+                self.stats.estimated_xp += convert_inc * cfg.estimated_xp_per_item()
+                self.stats.phase_text = f"第 {round_idx} 轮（极速回放）：转化 +{convert_inc} 件"
+                self._emit_stats()
+
+            kind = op.kind
+            if kind == "wait":
+                original = float(op.args[0])
+                tag = str(op.args[1]) if len(op.args) > 1 else ""
+                if tag == "ui":
+                    delay = ui_delay
+                elif tag == "scroll":
+                    delay = scroll_settle
+                else:
+                    hold_kind = down_stack[-1][0] if down_stack else ""
+                    if hold_kind == "mouse":
+                        delay = original if original >= 0.4 else max(0.02, original / speed)
+                    elif hold_kind == "key":
+                        delay = original if original >= 0.4 else max(0.022, original / speed)
+                    else:
+                        delay = max(0.015, original / speed)
+                self._sleep(delay, cfg)
+            elif kind == "move":
+                x, y, duration = op.args
+                self.driver.move_mouse(
+                    int(x), int(y), duration=0.0 if speed >= 2.0 else float(duration) / speed
+                )
+            elif kind == "mouse_down":
+                self.driver.mouse_down(op.args[0])
+                down_stack.append(("mouse", op.args[0]))
+            elif kind == "mouse_up":
+                self.driver.mouse_up(op.args[0])
+                self._pop_down(down_stack, "mouse", op.args[0])
+            elif kind == "key_down":
+                self.driver.key_down(op.args[0])
+                down_stack.append(("key", op.args[0]))
+            elif kind == "key_up":
+                self.driver.key_up(op.args[0])
+                self._pop_down(down_stack, "key", op.args[0])
+            elif kind == "scroll":
+                notches, step_delay = op.args
+                step = scroll_step if scroll_step > 0 else max(0.002, float(step_delay) / speed)
+                self.driver.scroll_wheel(int(notches), step_delay=step)
+
+    def _phase_buy(self, cfg: MacroConfig, round_idx: int, buy_target: Optional[int] = None) -> None:
+        if cfg.mode in ("full", "queue_test"):
             if cfg.armory_switch_mode == "click" and cfg.armory_tab_point.is_valid():
                 self.stats.phase_text = f"第 {round_idx} 轮：切换到军械库..."
                 self._emit_stats()
@@ -383,14 +562,15 @@ class MacroEngine:
                     cfg,
                     "军械库标签",
                 )
-                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg)
+                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
             elif cfg.armory_switch_mode == "key" and cfg.armory_switch_key.strip():
                 self.stats.phase_text = f"第 {round_idx} 轮：按键切换军械库..."
                 self._emit_stats()
                 self._press_or_hold_key(cfg.armory_switch_key, 0.06, cfg, "军械库快捷键")
-                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg)
+                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
 
-        buy_target = cfg.effective_items_per_round()
+        if buy_target is None:
+            buy_target = cfg.effective_items_per_round()
         if buy_target <= 0:
             self._log("⚠ 当前保险库剩余空位不足（计算结果为 0 件），跳过本轮购买，直接进入转化清仓！")
             return
@@ -401,60 +581,81 @@ class MacroEngine:
             self.stats.phase_text = f"第 {round_idx} 轮：购买第 {i}/{buy_target} 件"
             self._emit_stats()
 
-            if cfg.buy_action_mode == "ctrl_hold_item":
-                self._ctrl_hold_mouse(
-                    cfg.armory_item_point.x,
-                    cfg.armory_item_point.y,
-                    cfg.buy_hold_sec,
-                    cfg,
-                    f"购买并放入保险库#{i}",
-                )
-            elif cfg.buy_action_mode == "click_item":
-                self._click_or_hold_mouse(
-                    cfg.armory_item_point.x,
-                    cfg.armory_item_point.y,
-                    0.05,
-                    cfg,
-                    f"商品#{i}",
-                )
-            elif cfg.buy_action_mode == "hold_item":
-                self._click_or_hold_mouse(
-                    cfg.armory_item_point.x,
-                    cfg.armory_item_point.y,
-                    cfg.buy_hold_sec,
-                    cfg,
-                    f"长按商品#{i}",
-                )
-            elif cfg.buy_action_mode == "click_item_then_confirm":
-                self._click_or_hold_mouse(
-                    cfg.armory_item_point.x,
-                    cfg.armory_item_point.y,
-                    0.05,
-                    cfg,
-                    f"选中商品#{i}",
-                )
-                self._sleep(0.08, cfg)
-                self._click_or_hold_mouse(
-                    cfg.buy_confirm_point.x,
-                    cfg.buy_confirm_point.y,
-                    cfg.buy_hold_sec,
-                    cfg,
-                    f"确认购买#{i}",
-                )
-            elif cfg.buy_action_mode == "hover_press_key":
-                self._move(cfg.armory_item_point.x, cfg.armory_item_point.y, cfg)
-                self._sleep(0.05, cfg)
-                self._press_or_hold_key(cfg.buy_key, cfg.buy_hold_sec, cfg, f"按键购买#{i}")
-            else:
-                raise ValueError(f"未知购买模式: {cfg.buy_action_mode}")
+            self._rec_begin("buy")
+            try:
+                if cfg.buy_action_mode == "ctrl_hold_item":
+                    self._ctrl_hold_mouse(
+                        cfg.armory_item_point.x,
+                        cfg.armory_item_point.y,
+                        cfg.buy_hold_sec,
+                        cfg,
+                        f"购买并放入保险库#{i}",
+                        fast=True,
+                    )
+                elif cfg.buy_action_mode == "click_item":
+                    self._click_or_hold_mouse(
+                        cfg.armory_item_point.x,
+                        cfg.armory_item_point.y,
+                        0.05,
+                        cfg,
+                        f"商品#{i}",
+                        fast=True,
+                    )
+                elif cfg.buy_action_mode == "hold_item":
+                    self._click_or_hold_mouse(
+                        cfg.armory_item_point.x,
+                        cfg.armory_item_point.y,
+                        cfg.buy_hold_sec,
+                        cfg,
+                        f"长按商品#{i}",
+                        fast=True,
+                    )
+                elif cfg.buy_action_mode in TWO_POINT_MODES:
+                    menu = cfg.buy_action_mode == "menu_then_buy"
+                    if menu and not cfg.dry_run:
+                        bx, by = cfg.buy_confirm_point.x, cfg.buy_confirm_point.y
+                        before = self._capture_fn(bx - 32, by - 10, 64, 20)
+                    self._click_or_hold_mouse(
+                        cfg.armory_item_point.x,
+                        cfg.armory_item_point.y,
+                        0.05,
+                        cfg,
+                        f"选中商品#{i}",
+                        button="right" if menu else "left",
+                        fast=True,
+                    )
+                    self._sleep(max(0.015, cfg.buy_menu_delay_sec) if menu else 0.02, cfg)
+                    if menu and not cfg.dry_run:
+                        after = self._capture_fn(bx - 32, by - 10, 64, 20)
+                        if images_nearly_identical(before, after, pixel_diff_threshold=22):
+                            # 极速右键后菜单可能尚未绘制完：补等一次再确认，避免误判或误点
+                            self._sleep(0.08, cfg)
+                            after = self._capture_fn(bx - 32, by - 10, 64, 20)
+                            if images_nearly_identical(before, after, pixel_diff_threshold=22):
+                                raise ValueError("购买菜单位置没有变化，停止点击。请检查点位或调大菜单等待时间")
+                    self._click_or_hold_mouse(
+                        cfg.buy_confirm_point.x,
+                        cfg.buy_confirm_point.y,
+                        0.06 if menu else cfg.buy_hold_sec,
+                        cfg,
+                        f"确认购买#{i}",
+                        fast=True,
+                    )
+                elif cfg.buy_action_mode == "hover_press_key":
+                    self._move(cfg.armory_item_point.x, cfg.armory_item_point.y, cfg, fast=True)
+                    self._sleep(0.015, cfg)
+                    self._press_or_hold_key(cfg.buy_key, cfg.buy_hold_sec, cfg, f"按键购买#{i}", fast=True)
+                else:
+                    raise ValueError(f"未知购买模式: {cfg.buy_action_mode}")
 
-            self.stats.bought_count += 1
-            self._emit_stats()
-            self._sleep(self._jitter(cfg.buy_interval_sec, cfg), cfg)
+                self.stats.bought_count += 1
+                self._emit_stats()
+                self._sleep(cfg.buy_interval_sec, cfg)
+            finally:
+                self._rec_end("buy")
 
-    def _phase_convert(self, cfg: MacroConfig, round_idx: int) -> None:
-        # 1. 切换到保险库
-        if cfg.mode == "full":
+    def _switch_to_loadout(self, cfg: MacroConfig, round_idx: int) -> None:
+        if cfg.mode in ("full", "queue_test"):
             if cfg.vault_switch_mode == "click" and cfg.vault_tab_point.is_valid():
                 self.stats.phase_text = f"第 {round_idx} 轮：切换到保险库..."
                 self._emit_stats()
@@ -465,13 +666,51 @@ class MacroEngine:
                     cfg,
                     "保险库标签",
                 )
-                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg)
+                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
             elif cfg.vault_switch_mode == "key" and cfg.vault_switch_key.strip():
                 self.stats.phase_text = f"第 {round_idx} 轮：按键切换保险库..."
                 self._emit_stats()
                 self._press_or_hold_key(cfg.vault_switch_key, 0.06, cfg, "保险库快捷键")
-                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg)
+                self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
 
+    def _queue_test(self, cfg: MacroConfig, target: Optional[int] = None) -> None:
+        """独立的一轮测试，只扫描当前页，不进入清仓、补转或转换器确认流程。"""
+        template = RGBImage.load_ppm(cfg.resolve_template_path(self._base_dir))
+        rx, ry, rw, rh = cfg.get_search_rect()
+
+        def scan():
+            self._move(*cfg.vision_park_point(), cfg)
+            self._sleep(0.35, cfg)
+            frame = self._capture_fn(rx, ry, rw, rh)
+            if frame.is_mostly_black():
+                raise ValueError("识图区画面全黑，已停止")
+            return find_template_matches(frame, template, threshold=cfg.vision_threshold,
+                                         grey_rarity_only=True, max_matches=11)
+
+        self._switch_to_loadout(cfg, 1)
+        if scan():
+            raise ValueError("购买前当前页已有同款，请先移走，避免误选")
+        self._phase_buy(cfg, 1, target)
+        self._switch_to_loadout(cfg, 1)
+        self._sleep(0.55, cfg)
+        matches = scan()
+        expected = self.stats.bought_count
+        if len(matches) != expected or not expected:
+            raise ValueError(f"发出 {expected} 次购买，当前页匹配 {len(matches)} 件，未按 C。请核对库存，勿直接重试")
+        for index, m in enumerate(matches, 1):
+            self.stats.phase_text = f"仅入队 {index}/{expected}，不转换"
+            self._emit_stats()
+            self._move(rx + m.center_x, ry + m.center_y, cfg)
+            self._sleep(0.12, cfg)
+            self._press_or_hold_key("c", 0.045, cfg, "短按 C 入队")
+            self._sleep(0.15, cfg)
+        self.stats.phase_text = f"测试结束，已发出 {expected} 次入队操作，未转换。请核对游戏"
+        self._log(self.stats.phase_text)
+
+    def _phase_convert(self, cfg: MacroConfig, round_idx: int, target: Optional[int] = None) -> None:
+        if cfg.mode == "queue_test":
+            raise ValueError("入队测试禁止转换")
+        self._switch_to_loadout(cfg, round_idx)
         # 2. 切换到当前方案对应的分类（武器分类 / 芯片分类 / 自定义分类）
         meta = cfg.get_preset_meta()
         cat_label = meta.get("category_label", "目标分类")
@@ -485,16 +724,16 @@ class MacroEngine:
                 cfg,
                 cat_label,
             )
-            self._sleep(self._jitter(max(0.35, cfg.ui_switch_delay_sec * 0.7), cfg), cfg)
+            self._sleep(self._jitter(max(0.35, cfg.ui_switch_delay_sec * 0.7), cfg), cfg, "ui")
         elif cfg.vault_category_mode == "key" and cfg.vault_category_key.strip():
             self.stats.phase_text = f"第 {round_idx} 轮：按键切换{cat_label}..."
             self._emit_stats()
             self._press_or_hold_key(cfg.vault_category_key, 0.06, cfg, f"{cat_label}快捷键")
-            self._sleep(self._jitter(max(0.35, cfg.ui_switch_delay_sec * 0.7), cfg), cfg)
+            self._sleep(self._jitter(max(0.35, cfg.ui_switch_delay_sec * 0.7), cfg), cfg, "ui")
 
         # 3. 识别、加入物质转化器并执行转化（识图模式下支持单轮自动清仓循环，直到清空所有目标武器）
         if cfg.vault_scan_mode == "vision":
-            self._drain_convert_via_vision(cfg, round_idx)
+            self._drain_convert_via_vision(cfg, round_idx, target if cfg.mode == "full" else 0)
             return
 
         queued_count = self._queue_items_via_grid(cfg, round_idx)
@@ -530,22 +769,24 @@ class MacroEngine:
                 )
             else:
                 self._press_or_hold_key(cfg.converter_open_key, 0.06, cfg, "打开物质转化器")
-            self._sleep(self._jitter(cfg.converter_open_delay_sec, cfg), cfg)
+            self._sleep(self._jitter(cfg.converter_open_delay_sec, cfg), cfg, "ui")
 
         self.stats.phase_text = f"第 {round_idx} 轮：长按确认转化（{cfg.converter_hold_sec:.1f}s）..."
         self._emit_stats()
         ok = self._confirm_conversion(cfg)
 
+        if not ok:
+            return False
         self.stats.converted_count += batch_count
         self.stats.estimated_xp += batch_count * cfg.estimated_xp_per_item()
         self._emit_stats()
-        self._sleep(self._jitter(cfg.after_convert_delay_sec, cfg), cfg)
+        self._sleep(self._jitter(cfg.after_convert_delay_sec, cfg), cfg, "ui")
         return ok
 
     def _exit_converter_if_needed(self, cfg: MacroConfig) -> None:
         if cfg.converter_exit_mode == "esc":
             self._press_or_hold_key("esc", 0.06, cfg, "退出物质转化器")
-            self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg)
+            self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
         elif cfg.converter_exit_mode == "click" and cfg.converter_exit_point.is_valid():
             self._click_or_hold_mouse(
                 cfg.converter_exit_point.x,
@@ -554,7 +795,7 @@ class MacroEngine:
                 cfg,
                 "关闭物质转化器",
             )
-            self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg)
+            self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
 
     def _is_point_bright_green(self, x: int, y: int) -> bool:
         """检测绿色「转换物品」按钮区域是否仍处于亮绿色（可点击/未转化）状态。"""
@@ -654,307 +895,110 @@ class MacroEngine:
         except Exception:
             pass
 
-    def _drain_convert_via_vision(self, cfg: MacroConfig, round_idx: int) -> None:
-        """高速「攒批从顶到底」清仓循环：
-        1. 先回到武器分类最顶部，绝不漏最上方；
-        2. 逐屏向下扫描，发现目标立刻按 C 攒进左侧物质转换器，**攒满一整批（默认 28 把）或滚到最底部**才长按转化一次，彻底告别一行一转！
-        3. 攒满转化后下方武器会自动上移，微调回滚复查并继续清仓，直到触底清空为止；
-        4. 清空后自动 OCR 刷新保险库剩余空位，为下一轮动态计算最大购买数！
-        """
-        tpl_path = cfg.resolve_template_path(self._base_dir)
-        template = RGBImage.load_ppm(tpl_path)
+    def _drain_convert_via_vision(
+        self, cfg: MacroConfig, round_idx: int, expected: Optional[int] = None
+    ) -> None:
+        """完整模式达量即转；仅库存模式逐屏清空后转换。"""
+        template = RGBImage.load_ppm(cfg.resolve_template_path(self._base_dir))
         rx, ry, rw, rh = cfg.get_search_rect()
-        center_x = rx + rw // 2
-        center_y = ry + rh // 2
+        cx, cy = cfg.vision_park_point()
+        queued = 0
+        if expected is None:
+            expected = cfg.effective_items_per_round() if cfg.mode == "full" else 0
+        elif cfg.mode != "full":
+            expected = 0
 
-        if cfg.vault_tab_point.is_valid():
-            park_x, park_y = cfg.vault_tab_point.x, cfg.vault_tab_point.y
-        else:
-            park_x, park_y = max(30, rx - 40), max(30, ry)
+        def snapshot(after_scroll=False):
+            if self.driver.get_cursor_pos() != (cx, cy):
+                self._move(cx, cy, cfg)
+            self._sleep(0.06 if after_scroll else 0.18, cfg)
+            frame = self._capture_fn(rx, ry, rw, rh)
+            if frame.is_mostly_black():
+                raise ValueError("保险库截图全黑，未执行转换")
+            return frame
 
-        # 1. 先确保 100% 滚到武器列表最顶部（分段上滚并检测触顶），绝不遗漏最上方任何 CE
-        if cfg.vault_scroll_to_bottom:
-            self.stats.phase_text = f"第 {round_idx} 轮：正在回到武器列表最顶部..."
-            self._emit_stats()
-            self._scroll_to_exact_top(center_x, center_y, park_x, park_y, rx, ry, rw, rh, cfg)
-
-        batch_limit = cfg.effective_convert_batch_size()
-        max_batches = 1 if (cfg.dry_run or not cfg.drain_all_in_vault) else max(1, cfg.max_drain_batches)
-        max_scroll_steps = 1 if cfg.dry_run else max(8, cfg.vault_scroll_up_pages * 3)
-        step_notches = max(2, cfg.vault_scroll_up_notches)
-        is_last_round = round_idx >= cfg.rounds
-
-        round_converted = 0
-        batch_num = 0
-        queued_in_converter = 0
-        scroll_steps_done = 0
-        first_target_step: Optional[int] = None
-        saw_target_in_pass = False
-        empty_after_target = 0
-        converter_opened = False
-        prev_scroll_img: Optional[RGBImage] = None
-        reached_bottom = False
-
-        # 若上一轮转换器里已有未转化的残留物品（绿色按钮亮着），先直接清空转化器！
-        pt_confirm = cfg.converter_confirm_point
-        if (
-            not cfg.dry_run
-            and pt_confirm.is_valid()
-            and self._is_point_bright_green(pt_confirm.x, pt_confirm.y)
-        ):
-            self._log("🔎 检测到物质转换器内已有残留物品，先清空转化...")
-            self._open_and_confirm_converter(cfg, round_idx, batch_limit, need_open=False)
-            converter_opened = True
-
-        while batch_num < max_batches and scroll_steps_done <= max_scroll_steps:
-            self._check_safety(cfg)
-
-            self._move(park_x, park_y, cfg)
-            self._sleep(0.14, cfg)
-            self.stats.phase_text = (
-                f"第 {round_idx} 轮：扫描第 {scroll_steps_done + 1} 屏（已攒 {queued_in_converter}/{batch_limit} 把）"
-            )
-            self._emit_stats()
-
-            region_img = self._capture_fn(rx, ry, rw, rh)
-            matches = find_template_matches(
-                source=region_img,
-                template=template,
-                threshold=cfg.vision_threshold,
-                grey_rarity_only=cfg.vision_grey_rarity_only,
-                max_matches=max(48, batch_limit),
-            )
-
-            if matches:
-                prev_scroll_img = None
-                saw_target_in_pass = True
-                empty_after_target = 0
-                if first_target_step is None:
-                    first_target_step = scroll_steps_done
-
-                space_left = max(1, batch_limit - queued_in_converter)
-                has_more_on_same_screen = len(matches) > space_left
-                to_queue = matches[:space_left]
-                top_score = max(m.score for m in to_queue)
-                self._log(
-                    f"⚡ 第 {scroll_steps_done + 1} 屏识别到 {len(matches)} 把，送入 {len(to_queue)} 把"
-                    f"（已攒 {queued_in_converter + len(to_queue)}/{batch_limit}，最高匹配 {top_score * 100:.0f}%）"
-                )
-
-                for idx, m in enumerate(to_queue, start=1):
-                    self._check_safety(cfg)
-                    tx = rx + m.center_x
-                    ty = ry + m.center_y
-                    queued_in_converter += 1
-                    self.stats.phase_text = (
-                        f"第 {round_idx} 轮：高速送入转化器（已攒 {queued_in_converter}/{batch_limit}）"
-                    )
-                    self._emit_stats()
-
-                    self._move(tx, ty, cfg)
-                    self._sleep(self._jitter(cfg.queue_hover_settle_sec, cfg), cfg)
-                    self._press_or_hold_key(
-                        cfg.queue_item_key,
-                        cfg.queue_key_hold_sec,
-                        cfg,
-                        f"攒批#{queued_in_converter} ({tx},{ty})",
-                    )
-                    self._sleep(self._jitter(cfg.queue_step_interval_sec, cfg), cfg)
-
-                # 情况 A：已装满物质转换器（例如 4格手枪满载 8 把）→ 立刻一口气转化！
-                if queued_in_converter >= batch_limit or not cfg.drain_all_in_vault or cfg.dry_run:
-                    batch_num += 1
-                    confirmed = self._open_and_confirm_converter(
-                        cfg, round_idx, queued_in_converter, need_open=(not converter_opened)
-                    )
-                    converter_opened = True
-                    round_converted += queued_in_converter
-                    queued_in_converter = 0
-
-                    if not confirmed:
-                        self._log("⏹ 检测到转化未生效，停止本轮后续批次以防空转")
-                        break
-                    if not cfg.drain_all_in_vault or cfg.dry_run:
-                        break
-
-                    # 如果这一屏刚才还有没拿完的 CE（> batch_limit），无需滚动，原地立刻抓下一批 8 把！
-                    if has_more_on_same_screen:
-                        prev_scroll_img = None
-                        continue
-
-                    # 本屏已拿完且整批转化消失后，回到目标区上方一屏（或最顶部）防漏掉上移的行
-                    resume_step = max(0, (first_target_step or 0) - 1)
-                    if resume_step == 0:
-                        self._scroll_to_exact_top(center_x, center_y, park_x, park_y, rx, ry, rw, rh, cfg)
-                    else:
-                        back_steps = max(2, scroll_steps_done - resume_step + 1)
-                        self._scroll_vault(
-                            center_x,
-                            center_y,
-                            back_steps * step_notches + 4,
-                            cfg,
-                            f"转化后回到目标区上方(回退{back_steps}屏)",
-                            step_delay=0.01,
-                        )
-                    scroll_steps_done = resume_step
-                    saw_target_in_pass = False
-                    empty_after_target = 0
-                    prev_scroll_img = None
-                    continue
-
-                # 情况 B：本屏未攒满一整批 → 继续向下翻页攒更多
-                if scroll_steps_done >= max_scroll_steps:
-                    reached_bottom = True
-                    break
-
-                self._move(park_x, park_y, cfg)
-                self._sleep(0.08, cfg)
-                prev_scroll_img = self._capture_fn(rx, ry, rw, rh)
-                scroll_steps_done += 1
-                self._scroll_vault(
-                    center_x, center_y, -step_notches, cfg, f"未满批({queued_in_converter}/{batch_limit})，向下继续攒"
-                )
-                continue
-
-            # 当前屏没有目标武器：
-            if prev_scroll_img is not None and images_nearly_identical(prev_scroll_img, region_img):
-                reached_bottom = True
-                self._log(f"📍 画面已无滚动变化，精准触底停止（共扫描 {scroll_steps_done + 1} 屏）")
-                break
-
-            if saw_target_in_pass:
-                empty_after_target += 1
-                if empty_after_target >= 2:
-                    reached_bottom = True
-                    self._log("📍 目标武器区已扫描完毕（连续 2 屏无目标），立即结束下滚")
-                    break
-
-            prev_scroll_img = region_img
-            if cfg.dry_run or scroll_steps_done >= max_scroll_steps:
-                reached_bottom = True
-                break
-
-            scroll_steps_done += 1
-            self.stats.phase_text = f"第 {round_idx} 轮：向下翻页（第 {scroll_steps_done + 1} 屏，已攒 {queued_in_converter}）"
-            self._emit_stats()
-            self._scroll_vault(center_x, center_y, -step_notches, cfg, f"向下翻页({step_notches}格)")
-
-        # 扫到底部后，把转换器里最后攒着的零头（如最后 7~8 把）一次性结算掉！
-        if queued_in_converter > 0:
-            batch_num += 1
-            self._log(f"⚡ 收尾结算转换器中剩余的 {queued_in_converter} 把目标武器！")
-            confirmed = self._open_and_confirm_converter(
-                cfg, round_idx, queued_in_converter, need_open=(not converter_opened)
-            )
-            converter_opened = True
-            if confirmed:
-                round_converted += queued_in_converter
-            queued_in_converter = 0
-
-        # 终极兜底防遗漏检测：
-        # 1) 检查绿色「转换物品」按钮是否依然亮绿（例如转换器里还留着 8 把未结算），若有则立刻补转！
-        if (
-            not cfg.dry_run
-            and pt_confirm.is_valid()
-            and self._is_point_bright_green(pt_confirm.x, pt_confirm.y)
-        ):
-            self._log("🔍 检测到绿色「转换物品」按钮仍亮着（转换器仍有残留），自动补执行最终转化！")
-            self._open_and_confirm_converter(cfg, round_idx, batch_limit, need_open=False)
-
-        # 2) 在最后一个轮次，额外回到顶部再做一次全量复查，确保 0 把残留！
-        if is_last_round and not cfg.dry_run and cfg.drain_all_in_vault:
-            extra_cleared = self._final_round_sweep(
-                cfg, round_idx, template, rx, ry, rw, rh, center_x, center_y, park_x, park_y, batch_limit
-            )
-            if extra_cleared > 0:
-                round_converted += extra_cleared
-                self._log(f"✨ 末轮终极复查又清理并转化了 {extra_cleared} 把残留目标武器！")
-
-        if round_converted == 0:
-            self._log("⚠ 从顶到底扫描完毕，未识别到可转化的目标武器（零误拆）")
-        else:
-            self._log(
-                f"🎉 本轮清仓完毕！共 {batch_num} 批清空转化 {round_converted} 把目标武器！"
-            )
-
-        if reached_bottom or round_converted > 0:
-            self._try_refresh_vault_capacity(cfg)
-
-        self._exit_converter_if_needed(cfg)
-
-    def _final_round_sweep(
-        self,
-        cfg: MacroConfig,
-        round_idx: int,
-        template: RGBImage,
-        rx: int,
-        ry: int,
-        rw: int,
-        rh: int,
-        center_x: int,
-        center_y: int,
-        park_x: int,
-        park_y: int,
-        batch_limit: int,
-    ) -> int:
-        """最后一个轮次的终极防漏复查：回顶扫一遍 + 确认绿色转换按钮彻底熄灭，保证 100% 零残留。"""
-        self._log("🔎 进入末轮终极防漏复查：确认保险库与物质转换器 100% 零残留...")
-        total_extra = 0
-        pt_confirm = cfg.converter_confirm_point
-        step_notches = max(2, cfg.vault_scroll_up_notches)
-
-        for _attempt in range(6):
-            self._check_safety(cfg)
-            if cfg.vault_scroll_to_bottom:
-                self._scroll_to_exact_top(center_x, center_y, park_x, park_y, rx, ry, rw, rh, cfg)
-
-            queued = 0
-            prev_img: Optional[RGBImage] = None
-            for _step in range(max(6, cfg.vault_scroll_up_pages * 2)):
-                self._check_safety(cfg)
-                self._move(park_x, park_y, cfg)
-                self._sleep(0.14, cfg)
-                cur_img = self._capture_fn(rx, ry, rw, rh)
+        def clear_page(after_scroll=False):
+            nonlocal queued
+            frame = snapshot(after_scroll)
+            for attempt in range(4):
                 matches = find_template_matches(
-                    source=cur_img,
-                    template=template,
-                    threshold=cfg.vision_threshold,
+                    frame, template, threshold=cfg.vision_threshold,
                     grey_rarity_only=cfg.vision_grey_rarity_only,
-                    max_matches=batch_limit,
-                )
-                if matches:
-                    take = matches[: max(1, batch_limit - queued)]
-                    for m in take:
-                        tx, ty = rx + m.center_x, ry + m.center_y
-                        self._move(tx, ty, cfg)
-                        self._sleep(self._jitter(cfg.queue_hover_settle_sec, cfg), cfg)
-                        self._press_or_hold_key(cfg.queue_item_key, cfg.queue_key_hold_sec, cfg, "末轮复查入队")
-                        self._sleep(self._jitter(cfg.queue_step_interval_sec, cfg), cfg)
-                        queued += 1
-                    if queued >= batch_limit:
+                    coarse_step=2, max_matches=128)
+                targets = [m for m in matches if not has_queue_marker(frame, m)]
+                if not targets:
+                    if attempt and pending:
+                        raise ValueError("目标已消失但入队标记未确认，已停止滚动，请检查当前页")
+                    return frame
+                if attempt == 3:
+                    raise ValueError("同屏仍有目标未入队，已停止，未转换")
+                targets.sort(key=lambda m: (m.center_y, m.center_x))
+                if expected:
+                    targets = targets[:expected - queued]
+                for m in targets:
+                    self._move(rx + m.center_x, ry + m.center_y, cfg)
+                    self._sleep(max(0.065, cfg.queue_hover_settle_sec), cfg)
+                    self._press_or_hold_key(cfg.queue_item_key, cfg.queue_key_hold_sec, cfg, "添加到转换器")
+                    self._sleep(cfg.queue_step_interval_sec, cfg)
+                if cfg.dry_run:
+                    return frame
+
+                # 只计入实际变成标记的格子。未确认时先等动画，不盲按 C。
+                pending = targets
+                for _ in range(3):
+                    frame = snapshot()
+                    pending = [m for m in pending if not has_queue_marker(frame, m)]
+                    if not pending:
                         break
-                    self._move(park_x, park_y, cfg)
-                    self._sleep(0.08, cfg)
-                    prev_img = self._capture_fn(rx, ry, rw, rh)
-                    self._scroll_vault(center_x, center_y, -step_notches, cfg, "末轮复查下滚")
-                    continue
+                queued += len(targets) - len(pending)
+                self.stats.phase_text = f"第 {round_idx} 轮 · 已确认入队 {queued} 件"
+                self._emit_stats()
+                if expected and queued >= expected:
+                    return frame
+                if pending:
+                    self._log(f"有 {len(pending)} 格未确认入队，重新识别后仅重试仍显示目标的格子")
+            raise RuntimeError("无法确认入队结果")
 
-                if prev_img is not None and images_nearly_identical(prev_img, cur_img):
+        limit = cfg.scroll_limit or max(32, cfg.vault_total_slots)
+        self._log(f"滚动：每次 {cfg.scroll_notches} 格，等待 {cfg.scroll_settle_ms} ms，单向上限 {limit} 次")
+        frame = clear_page()
+        if cfg.dry_run:
+            return
+        # 先扫当前页，再逐步上行到顶。此后在两端换向，每次发滚轮前均已清页。
+        for sweep in range(5):
+            if expected and queued >= expected:
+                break
+            direction = 1 if sweep % 2 == 0 else -1
+            label = "上滚" if direction > 0 else "下滚"
+            before = queued
+            unchanged = 0
+            for page in range(1, limit + 1):
+                self._log(f"当前页无待入队目标 · {label} {cfg.scroll_notches} 格 ({page}/{limit})")
+                self._scroll_vault(cx, cy, direction * cfg.scroll_notches, cfg, label)
+                current = clear_page(after_scroll=True)
+                if expected and queued >= expected:
                     break
-                prev_img = cur_img
-                self._scroll_vault(center_x, center_y, -step_notches, cfg, "末轮复查下滚")
-
-            green_active = pt_confirm.is_valid() and self._is_point_bright_green(pt_confirm.x, pt_confirm.y)
-            if queued == 0 and not green_active:
-                self._log("✔ 末轮复查通过：保险库与转换器已 100% 清空！")
+                unchanged = unchanged + 1 if images_nearly_identical(frame, current) else 0
+                frame = current
+                if unchanged >= (6 if direction < 0 and queued < expected else 2):
+                    break
+            else:
+                raise ValueError(f"{label}已达 {limit} 次上限，无法确认边界，未转换。请调大单向上限或设为 0")
+            self._log(f"{label}结束，新增 {queued-before} 件，累计确认 {queued} 件")
+            if (expected and queued >= expected) or (not expected and sweep and queued == before):
                 break
-
-            ok = self._open_and_confirm_converter(cfg, round_idx, max(queued, 1), need_open=(not green_active))
-            total_extra += queued
-            if not ok:
-                break
-
-        return total_extra
+        else:
+            raise ValueError(f"多次复查后未清空或数量不足，已确认 {queued} 件，目标 {expected} 件，未转换")
+        if queued:
+            self._log(f"本轮已确认 {queued}/{expected} 件，立即转换" if expected else f"整遍复查无剩余目标，统一转换 {queued} 件")
+            self._rec_begin("convert")
+            try:
+                if not self._open_and_confirm_converter(cfg, round_idx, queued, need_open=True):
+                    raise ValueError("转换未确认，停止下一轮购买")
+            finally:
+                self._rec_end("convert")
+            self._exit_converter_if_needed(cfg)
+        self._try_refresh_vault_capacity(cfg)
 
     def _queue_items_via_grid(self, cfg: MacroConfig, round_idx: int) -> int:
         targets = cfg.get_vault_targets()

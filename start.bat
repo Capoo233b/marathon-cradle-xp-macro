@@ -4,6 +4,13 @@ setlocal EnableDelayedExpansion
 cd /d "%~dp0"
 
 set "PY_CMD="
+if exist ".venv\Scripts\python.exe" (
+    ".venv\Scripts\python.exe" -c "import tkinter" >nul 2>&1
+    if !errorlevel! equ 0 (
+        set "PY_CMD=.venv\Scripts\python.exe"
+        goto :found
+    )
+)
 for /f "delims=" %%I in ('where python 2^>nul') do (
     "%%I" -c "import tkinter" >nul 2>&1
     if !errorlevel! equ 0 (

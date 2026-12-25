@@ -140,28 +140,57 @@ user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
 user32.GetAsyncKeyState.restype = wintypes.SHORT
 user32.GetForegroundWindow.argtypes = ()
 user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.GetClientRect.restype = wintypes.BOOL
+user32.ClientToScreen.argtypes = (wintypes.HWND, ctypes.POINTER(POINT))
+user32.ClientToScreen.restype = wintypes.BOOL
 user32.GetWindowTextLengthW.argtypes = (wintypes.HWND,)
 user32.GetWindowTextLengthW.restype = ctypes.c_int
 user32.GetWindowTextW.argtypes = (wintypes.HWND, wintypes.LPWSTR, ctypes.c_int)
 user32.GetWindowTextW.restype = ctypes.c_int
 user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
 user32.GetSystemMetrics.restype = ctypes.c_int
+user32.IsWindowVisible.argtypes = (wintypes.HWND,)
+user32.IsWindowVisible.restype = wintypes.BOOL
+user32.IsIconic.argtypes = (wintypes.HWND,)
+user32.IsIconic.restype = wintypes.BOOL
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+user32.EnumWindows.argtypes = (WNDENUMPROC, wintypes.LPARAM)
+user32.EnumWindows.restype = wintypes.BOOL
 
 GWL_EXSTYLE = -20
 WS_EX_LAYERED = 0x00080000
 WS_EX_TRANSPARENT = 0x00000020
 WS_EX_NOACTIVATE = 0x08000000
 WS_EX_TOOLWINDOW = 0x00000080
+GA_ROOT = 2
+HWND_TOPMOST = -1
+SWP_NOACTIVATE = 0x0010
+SWP_SHOWWINDOW = 0x0040
+user32.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+user32.GetAncestor.restype = wintypes.HWND
+user32.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+user32.GetWindowLongW.restype = wintypes.LONG
+user32.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.LONG)
+user32.SetWindowLongW.restype = wintypes.LONG
+user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                               ctypes.c_int, ctypes.c_int, wintypes.UINT)
+user32.SetWindowPos.restype = wintypes.BOOL
+user32.SetLayeredWindowAttributes.argtypes = (wintypes.HWND, wintypes.DWORD, wintypes.BYTE, wintypes.DWORD)
+user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
 
 
-def make_window_clickthrough(hwnd: int) -> None:
-    """将指定窗口设为鼠标穿透且不抢夺焦点（用于游戏上方悬浮提示条）。"""
-    try:
-        style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        new_style = style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
-        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, new_style)
-    except Exception:
-        pass
+def position_hud(widget: int, x: int, y: int, width: int, height: int) -> None:
+    """Tk 的 winfo_id 可能是内容子窗口；透明度和置顶必须应用在外层 HWND。"""
+    hwnd = user32.GetAncestor(widget, GA_ROOT) or widget
+    style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+    wanted = style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+    if style != wanted:
+        user32.SetWindowLongW(hwnd, GWL_EXSTYLE, wanted)
+    if not user32.SetLayeredWindowAttributes(hwnd, 0, 250, 2):  # LWA_ALPHA
+        raise ctypes.WinError(ctypes.get_last_error())
+    if not user32.SetWindowPos(hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW):
+        raise ctypes.WinError(ctypes.get_last_error())
 
 
 def enable_dpi_awareness() -> None:
@@ -234,6 +263,50 @@ def get_foreground_window_title() -> str:
     return buf.value
 
 
+def get_game_client(keyword: str) -> Tuple[int, int, int, int]:
+    """前台游戏客户区的桌面原点及宽高，不包含标题栏和边框。"""
+    hwnd = user32.GetForegroundWindow()
+    if not hwnd or not keyword.strip() or keyword.strip().casefold() not in get_foreground_window_title().casefold():
+        raise ValueError(f"请切回游戏窗口「{keyword}」")
+    bounds, origin = wintypes.RECT(), POINT()
+    if (not user32.GetClientRect(hwnd, ctypes.byref(bounds))
+            or not user32.ClientToScreen(hwnd, ctypes.byref(origin))
+            or bounds.right <= 0 or bounds.bottom <= 0 or hwnd != user32.GetForegroundWindow()):
+        raise ValueError("无法读取游戏客户区，请重新切回游戏")
+    return origin.x, origin.y, bounds.right, bounds.bottom
+
+
+def find_game_client(keyword: str) -> Tuple[int, int, int, int]:
+    """按窗口标题查找游戏客户区（不要求游戏在前台），用于启动前自动读取保险库容量。"""
+    kw = keyword.strip().casefold()
+    if not kw:
+        raise ValueError("未设置游戏窗口关键词")
+    found: list[Tuple[int, int, int, int]] = []
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        if kw not in buf.value.casefold():
+            return True
+        bounds, origin = wintypes.RECT(), POINT()
+        if (user32.GetClientRect(hwnd, ctypes.byref(bounds))
+                and user32.ClientToScreen(hwnd, ctypes.byref(origin))
+                and bounds.right > 0 and bounds.bottom > 0):
+            found.append((origin.x, origin.y, bounds.right, bounds.bottom))
+            return False
+        return True
+
+    user32.EnumWindows(WNDENUMPROC(_callback), 0)
+    if not found:
+        raise ValueError(f"未找到标题包含「{keyword}」的游戏窗口")
+    return found[0]
+
+
 class WinInputDriver:
     """负责发送硬件扫描码键盘事件与鼠标操作，并追踪已按下状态确保安全释放。"""
 
@@ -246,6 +319,9 @@ class WinInputDriver:
 
     def get_foreground_window_title(self) -> str:
         return get_foreground_window_title()
+
+    def get_game_client(self, keyword: str) -> Tuple[int, int, int, int]:
+        return get_game_client(keyword)
 
     def move_mouse(self, x: int, y: int, duration: float = 0.06) -> None:
         """移动鼠标到指定物理坐标（支持短平滑插值，避免部分游戏忽略瞬移）。"""

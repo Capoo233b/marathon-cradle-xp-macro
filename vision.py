@@ -10,6 +10,7 @@ import re
 import subprocess
 import tempfile
 from typing import List, Optional, Tuple
+import unicodedata
 
 # ---------------- Win32 GDI 结构体与函数 ----------------
 
@@ -362,6 +363,30 @@ class MatchResult:
         return self.y + self.height // 2
 
 
+def has_queue_marker(frame: RGBImage, match: MatchResult) -> bool:
+    """检测卡片中心入队符号的右上、左下空心方框和另一对折角。"""
+    size = min(match.width, match.height)
+    data, stride = frame.data, frame.width * 3
+    # 样本裁剪可能不居中，在卡片中央的小范围内搜索；按 UI 尺寸缩放。
+    radius = max(5, round(size * 0.065))
+    base = max(6, round(size * 0.08))
+    for r in (base, base + 1, base - 1, base + 2, base - 2):
+        def offset(x, y):
+            return round(y * r / 11) * stride + round(x * r / 11) * 3
+
+        bright = [offset(x, y) for x, y in (
+            (5,-8), (11,-8), (8,-11), (8,-5), (-5,8), (-11,8), (-8,11), (-8,5),
+            (-11,-5), (-5,-11), (11,5), (5,11))]
+        dark = [offset(8,-8), offset(-8,8), 0]
+        for y in range(max(r, match.center_y-radius), min(frame.height-r, match.center_y+radius+1)):
+            for x in range(max(r, match.center_x-radius), min(frame.width-r, match.center_x+radius+1)):
+                i = y * stride + x * 3 + 1
+                bg = max(data[i+d] for d in dark)
+                if bg < 85 and sum(data[i+d] >= bg + 25 for d in bright) >= 10:
+                    return True
+    return False
+
+
 def badge_max_saturation(img: RGBImage, x: int, y: int, w: int, h: int) -> int:
     """检查卡片左上角品质角标区域的高饱和度像素（用于识别金/紫/红/蓝/绿装备并拒拆）。
 
@@ -471,8 +496,8 @@ def find_template_matches(
     if tw < 8 or th < 8 or sw < tw or sh < th:
         return []
 
-    # 自适应粗筛步长：大图标用更大步长（约 1/18 图标尺寸，上限 8px），兼顾速度与零漏检
-    step = int(coarse_step) if coarse_step >= 2 else max(4, min(8, min(tw, th) // 18))
+    # 大卡片也需密采样，8px 步长会把相邻卡片的错位候选送入去重。
+    step = int(coarse_step) if coarse_step >= 2 else 2
 
     # 粗筛使用 5x5=25 采样点，精筛使用 10x10=100 采样点
     coarse_pts = _build_sample_points(tw, th, grid_n=5, margin_ratio=0.10, template=template)
@@ -713,12 +738,11 @@ def parse_vault_capacity_text(text: str) -> Optional[Tuple[int, int]]:
     return used, total
 
 
-def ocr_vault_capacity(img: RGBImage) -> Optional[Tuple[int, int]]:
-    """使用 Windows 内置 WinRT OCR 识别保险库容量数字（已占/上限），零第三方依赖。"""
-    if img.width < 16 or img.height < 8 or img.is_mostly_black():
+def _winrt_ocr_text(img: RGBImage, scale: int = 3, timeout: float = 8.0) -> Optional[str]:
+    """使用 Windows 内置 WinRT OCR 识别图片文字（放大 + 反色对比度拉伸，零第三方依赖）。"""
+    if img.width < 8 or img.height < 6 or img.is_mostly_black():
         return None
-    # 放大 3 倍并做反色对比度拉伸（暗底白字 → 白底黑字），极大提升 WinRT OCR 数字精度
-    up = img.resize_nearest(img.width * 3, img.height * 3)
+    up = img.resize_nearest(img.width * scale, img.height * scale)
     d = up.data
     inv = bytearray(len(d))
     for i in range(0, len(d), 3):
@@ -733,7 +757,7 @@ def ocr_vault_capacity(img: RGBImage) -> Optional[Tuple[int, int]]:
         inv[i + 2] = v
 
     with tempfile.TemporaryDirectory() as tmp:
-        bmp_path = Path(tmp) / "cap.bmp"
+        bmp_path = Path(tmp) / "ocr.bmp"
         # 直接写标准 24-bit 自顶向下 BMP（无需额外依赖）
         w, h = up.width, up.height
         row_pad = (4 - (w * 3) % 4) % 4
@@ -756,7 +780,6 @@ def ocr_vault_capacity(img: RGBImage) -> Optional[Tuple[int, int]]:
             s0 = y * w * 3
             s1 = s0 + w * 3
             row = inv[s0:s1]
-            # 灰度 R=G=B，直接复制即可
             body[dst : dst + w * 3] = row
             dst += w * 3
             if row_pad:
@@ -766,6 +789,7 @@ def ocr_vault_capacity(img: RGBImage) -> Optional[Tuple[int, int]]:
 
         p_esc = str(bmp_path).replace("'", "''")
         ps = (
+            "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
             "Add-Type -AssemblyName System.Runtime.WindowsRuntime; "
             "$m = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { "
             "$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and "
@@ -785,12 +809,84 @@ def ocr_vault_capacity(img: RGBImage) -> Optional[Tuple[int, int]]:
             proc = subprocess.run(
                 ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
                 capture_output=True,
-                text=True,
-                timeout=8,
+                timeout=timeout,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except Exception:
             return None
         if proc.returncode != 0:
             return None
-        return parse_vault_capacity_text(proc.stdout.strip())
+        raw = proc.stdout or b""
+        text = ""
+        for enc in ("utf-8", "gbk", "mbcs"):
+            try:
+                text = raw.decode(enc)
+                break
+            except Exception:
+                continue
+        if not text:
+            text = raw.decode("utf-8", errors="ignore")
+        return text.strip()
+
+
+def ocr_vault_capacity(img: RGBImage) -> Optional[Tuple[int, int]]:
+    """识别保险库容量数字（已占/上限），零第三方依赖。"""
+    if img.width < 16 or img.height < 8:
+        return None
+    text = _winrt_ocr_text(img, scale=3)
+    if not text:
+        return None
+    return parse_vault_capacity_text(text)
+
+
+def parse_credit_balance_text(text: str) -> Optional[int]:
+    """从 OCR 文本中解析左上角信用点余额（如 '126,527'、'126 ， 527'、'126 527'）。"""
+    if not text:
+        return None
+    # NFKC 会把全角数字/逗号/句点/空格统一成半角（如 "126 ， 527" -> "126 , 527"）
+    cleaned = unicodedata.normalize("NFKC", text)
+    cleaned = (
+        cleaned.replace("O", "0")
+        .replace("o", "0")
+        .replace("l", "1")
+        .replace("I", "1")
+        .replace("|", "1")
+    )
+    m = re.search(r"(?<![A-Za-z])\d[\d,\.\s]{0,14}(?![A-Za-z])", cleaned)
+    if not m:
+        return None
+    digits = re.sub(r"\D", "", m.group(0).strip(" ,."))
+    if not digits or len(digits) > 9:
+        return None
+    return int(digits)
+
+
+def _pad_image(img: RGBImage, pad: int = 16, rgb: Tuple[int, int, int] = (10, 12, 16)) -> RGBImage:
+    """在图片四周补深色边距，减少文字贴边导致 WinRT OCR 漏字/乱码。"""
+    if pad <= 0:
+        return img
+    w, h = img.width + pad * 2, img.height + pad * 2
+    row = bytes(rgb) * w
+    edge = bytes(rgb) * pad
+    stride = img.width * 3
+    parts = [row * pad]
+    for y in range(img.height):
+        parts.append(edge)
+        parts.append(img.data[y * stride : (y + 1) * stride])
+        parts.append(edge)
+    parts.append(row * pad)
+    return RGBImage(w, h, b"".join(parts))
+
+
+def ocr_credit_balance(img: RGBImage) -> Optional[int]:
+    """识别游戏左上角信用点余额数字。"""
+    if img.width < 8 or img.height < 6:
+        return None
+    padded = _pad_image(img, 16)
+    for target, scale in ((padded, 4), (img, 3)):
+        text = _winrt_ocr_text(target, scale=scale)
+        if text:
+            value = parse_credit_balance_text(text)
+            if value is not None:
+                return value
+    return None
