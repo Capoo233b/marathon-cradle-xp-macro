@@ -1,4 +1,5 @@
-"""《失落星船：马拉松》摇篮经验自动转化助手 - 多方案适配 & 高分屏自适应 GUI 主程序。
+"""《失落星船：马拉松》摇篮经验自动转化助手 - 多方案适配 & 极简主界面。
+
 作者：杜兰达尔
 """
 
@@ -6,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import queue
+import sys
 import threading
 import time
 import tkinter as tk
@@ -23,6 +25,8 @@ from config import (
     Point,
     SPEED_PROFILES,
     get_app_dir,
+    get_calibration_steps,
+    GUIDE_KEYS,
 )
 from engine import MacroEngine, RunStats
 from vision import (
@@ -32,19 +36,24 @@ from vision import (
     diagnose_best_match,
     find_template_matches,
     load_image_any,
+    ocr_credit_balance,
     ocr_vault_capacity,
 )
 from win_input import (
     VK_MAP,
     WinInputDriver,
     enable_dpi_awareness,
+    find_game_client,
     get_cursor_pos,
+    get_game_client,
     get_foreground_window_title,
     get_screen_size,
     is_admin,
     is_key_pressed,
-    make_window_clickthrough,
+    position_hud,
 )
+
+from tutorial import TUTORIAL_SECTIONS, TUTORIAL_TITLE
 
 APP_DIR = get_app_dir()
 CONFIG_PATH = APP_DIR / "config.json"
@@ -55,6 +64,7 @@ SWITCH_MODE_LABELS = {
     "不切换（手动切）": "none",
 }
 BUY_MODE_LABELS = {
+    "右键商品 → 购买并放入保险库（四点引导）": "menu_then_buy",
     "按住 Ctrl + 长按左键（购买并放入保险库，推荐）": "ctrl_hold_item",
     "左键直接点击商品": "click_item",
     "左键长按商品": "hold_item",
@@ -75,15 +85,19 @@ EXIT_CONV_LABELS = {
     "按 Esc 退出": "esc",
     "点击关闭/返回按钮": "click",
 }
+MODE_LABELS = {
+    "完整运行（购买 → 转化，首轮录制 / 后续极速回放）": "full",
+    "仅入队测试（最多 10 件，不转化）": "queue_test",
+    "只转化保险库库存": "convert_only",
+    "只购买入库": "buy_only",
+}
 
-POINT_KEYS_ORDER = [
-    "armory_tab_point",
-    "armory_item_point",
-    "vault_tab_point",
-    "vault_category_point",
-    "converter_icon_point",
-    "converter_confirm_point",
-]
+PAPER = "#f4f6fb"
+CARD = "#ffffff"
+INK = "#14233c"
+MUTED = "#64748b"
+BLUE = "#2563eb"
+BORDER = "#dfe6f2"
 
 
 def _rev(mapping: Dict[str, str]) -> Dict[str, str]:
@@ -95,6 +109,33 @@ def _beep(freq: int = 880, duration_ms: int = 75) -> None:
         threading.Thread(target=winsound.Beep, args=(freq, duration_ms), daemon=True).start()
     except Exception:
         pass
+
+
+def _flat_button(
+    parent: tk.Misc,
+    text: str,
+    command: Callable[[], None],
+    primary: bool = False,
+    **kw: object,
+) -> tk.Button:
+    bg = BLUE if primary else "#eaf0fb"
+    fg = "#ffffff" if primary else "#1d4ed8"
+    return tk.Button(
+        parent,
+        text=text,
+        command=command,
+        cursor="hand2",
+        relief="flat",
+        bd=0,
+        font=kw.pop("font", ("Microsoft YaHei UI", 9, "bold" if primary else "normal")),
+        padx=kw.pop("padx", 12),
+        pady=kw.pop("pady", 6),
+        bg=bg,
+        fg=fg,
+        activebackground="#1d4ed8" if primary else "#dbe7ff",
+        activeforeground="#ffffff" if primary else INK,
+        **kw,
+    )
 
 
 class GlobalHotkeyMonitor:
@@ -148,7 +189,6 @@ class OverlayHUD:
             self.win = tk.Toplevel(self.root)
             self.win.overrideredirect(True)
             self.win.attributes("-topmost", True)
-            self.win.attributes("-alpha", 0.92)
             self.win.configure(bg=bg)
 
             self._frame = tk.Frame(
@@ -174,12 +214,6 @@ class OverlayHUD:
             )
             self._lbl_sub.pack(pady=(3, 0))
 
-            self.win.update_idletasks()
-            try:
-                make_window_clickthrough(int(self.win.winfo_id()))
-            except Exception:
-                pass
-
         if self._frame is not None and self._lbl_title is not None and self._lbl_sub is not None:
             self._frame.configure(bg=bg, highlightbackground=accent)
             self._lbl_title.configure(bg=bg)
@@ -189,11 +223,21 @@ class OverlayHUD:
         self._sub_var.set(subtitle)
         self.win.deiconify()
         self.win.update_idletasks()
-        sw, _ = get_screen_size()
-        w = max(520, self.win.winfo_reqwidth())
+        self.reposition()
+
+    def reposition(self, client: Optional[Tuple[int, int, int, int]] = None) -> None:
+        if self.win is None or not self.win.winfo_exists():
+            return
+        left, top, sw, sh = client or (0, 0, *get_screen_size())
+        w = min(sw, max(520, self.win.winfo_reqwidth()))
         h = self.win.winfo_reqheight()
-        x = max(0, (sw - w) // 2)
-        self.win.geometry(f"{w}x{h}+{x}+18")
+        x = left + (sw - w) // 2
+        y = top + (max(55, sh // 10) if client else 72)
+        try:
+            position_hud(self.win.winfo_id(), x, y, w, h)
+        except OSError:
+            self.win.geometry(f"{w}x{h}+{max(x, 0)}+{max(y, 0)}")
+            self.win.lift()
 
     def hide(self) -> None:
         if self.win is not None and self.win.winfo_exists():
@@ -215,11 +259,13 @@ class ScreenSnipOverlay:
         banner_text: str,
         on_selected: Callable[[int, int, int, int, RGBImage], None],
         on_cancel: Callable[[], None],
+        square: bool = False,
     ) -> None:
         self.root = root
         self.screenshot = screenshot
         self.on_selected = on_selected
         self.on_cancel = on_cancel
+        self._square = square
         self._start_xy: Optional[Tuple[int, int]] = None
         self._rect_id: Optional[int] = None
         self._size_id: Optional[int] = None
@@ -246,7 +292,7 @@ class ScreenSnipOverlay:
             40,
             text=f"{banner_text}  （按住左键拖框松手确认 · 右键或 Esc 取消）",
             fill="#ffffff",
-            font=("Microsoft YaHei UI", 11, "bold"),
+            font=("Microsoft YaHei UI", 10, "bold"),
         )
 
         self.canvas.bind("<ButtonPress-1>", self._on_press)
@@ -269,21 +315,37 @@ class ScreenSnipOverlay:
             event.x + 8, event.y - 12, text="", fill="#22c55e", anchor="w", font=("Consolas", 11, "bold")
         )
 
+    def _square_end(self, x0: int, y0: int, x1: int, y1: int) -> Tuple[int, int]:
+        """把拖框终点约束为与起点构成 1:1 正方形（不超出画面）。"""
+        sw, sh = self.screenshot.width, self.screenshot.height
+        dx, dy = x1 - x0, y1 - y0
+        side = max(abs(dx), abs(dy))
+        sx = 1 if dx >= 0 else -1
+        sy = 1 if dy >= 0 else -1
+        max_x = (sw - 1 - x0) if sx > 0 else x0
+        max_y = (sh - 1 - y0) if sy > 0 else y0
+        side = min(side, max_x, max_y)
+        return x0 + sx * side, y0 + sy * side
+
     def _on_drag(self, event: tk.Event) -> None:
         if self._start_xy is None or self._rect_id is None or self._size_id is None:
             return
         x0, y0 = self._start_xy
         x1, y1 = int(event.x), int(event.y)
+        if self._square:
+            x1, y1 = self._square_end(x0, y0, x1, y1)
         self.canvas.coords(self._rect_id, x0, y0, x1, y1)
         w, h = abs(x1 - x0), abs(y1 - y0)
         self.canvas.coords(self._size_id, min(x0, x1) + 4, max(18, min(y0, y1) - 16))
-        self.canvas.itemconfigure(self._size_id, text=f"{w} × {h} px")
+        self.canvas.itemconfigure(self._size_id, text=f"{w} × {h} px" + (" (1:1)" if self._square else ""))
 
     def _on_release(self, event: tk.Event) -> None:
         if self._start_xy is None:
             return
         x0, y0 = self._start_xy
         x1, y1 = int(event.x), int(event.y)
+        if self._square:
+            x1, y1 = self._square_end(x0, y0, x1, y1)
         rx, ry = min(x0, x1), min(y0, y1)
         rw, rh = abs(x1 - x0), abs(y1 - y0)
         self.win.destroy()
@@ -299,12 +361,11 @@ class ScreenSnipOverlay:
 
 
 class MarathonSimpleApp:
-    """多方案适配、高分屏 DPI 自适应的极简三步主界面。作者：杜兰达尔。"""
+    """极简主界面：选方案 → 点开始 → 自动读容量并询问信用点 → 首轮录制、后续极速回放。"""
 
     def __init__(self, root: tk.Tk, show_startup_disclaimer: bool = True) -> None:
         self.root = root
-        self.root.title(f"{APP_NAME} {APP_VERSION}  |  作者：{APP_AUTHOR}")
-        self.root.configure(bg="#eef2f7")
+        self.root.title(f"摇篮助手 {APP_VERSION}  |  by {APP_AUTHOR}")
         self._apply_window_icon()
 
         try:
@@ -322,24 +383,32 @@ class MarathonSimpleApp:
             on_capacity=lambda u, t: self.ui_queue.put(lambda u_=u, t_=t: self._on_engine_capacity(u_, t_)),
         )
         self.config = MacroConfig.load(CONFIG_PATH)
+        if not CONFIG_PATH.exists():
+            self.config.mode = "queue_test"
+            self.config.buy_action_mode = "menu_then_buy"
         self.hud = OverlayHUD(self.root)
 
-        self._wizard_steps: List[Tuple[str, str, str]] = []
+        self._wizard_steps: List[Tuple[str, str, str, str]] = []
         self._wizard_idx: int = -1
+        self._wizard_client_size: Optional[Tuple[int, int]] = None
         self._adv_win: Optional[tk.Toplevel] = None
-        self._thumb_photo: Optional[tk.PhotoImage] = None
-        self._point_buttons: Dict[str, ttk.Button] = {}
+        self._credits_dialog: Optional[tk.Toplevel] = None
+        self._credits_dialog_open: bool = False
+        self._capacity_reading: bool = False
+        self._capacity_cancel = threading.Event()
         self._snip_active: bool = False
+        self._snip_token: int = 0
         self._suppress_trace: bool = False
 
         self._init_vars()
         self._build_ui()
         self._sync_ui_from_config()
-        self._fit_window_to_dpi()
 
         self.hotkey_monitor = GlobalHotkeyMonitor(
             {
+                "f5": lambda: self.ui_queue.put(self._on_hotkey_f5),
                 "f6": lambda: self.ui_queue.put(self._on_hotkey_f6),
+                "f7": lambda: self.ui_queue.put(self._start_guide),
                 "f8": lambda: self.ui_queue.put(self._on_hotkey_f8),
                 "f9": lambda: self.ui_queue.put(self._on_hotkey_f9),
             },
@@ -353,15 +422,15 @@ class MarathonSimpleApp:
 
         if show_startup_disclaimer and not self.config.disclaimer_accepted:
             self.root.after(120, lambda: self._show_disclaimer_dialog(require_agree=True))
+        elif show_startup_disclaimer and not getattr(self.config, "tutorial_seen", False):
+            self.root.after(220, lambda: self._show_tutorial_dialog(first_time=True))
 
     def _s(self, px: int) -> int:
         return max(1, int(round(px * self._dpi_scale)))
 
     def _apply_window_icon(self) -> None:
-        import sys as _sys
-
         candidates = [APP_DIR / "app_icon.ico"]
-        meipass = getattr(_sys, "_MEIPASS", None)
+        meipass = getattr(sys, "_MEIPASS", None)
         if meipass:
             candidates.insert(0, Path(meipass) / "app_icon.ico")
         for ico in candidates:
@@ -372,386 +441,347 @@ class MarathonSimpleApp:
                 except Exception:
                     pass
 
-    def _fit_window_to_dpi(self) -> None:
-        self.root.update_idletasks()
-        sw, sh = get_screen_size()
-        req_w = self.root.winfo_reqwidth()
-        req_h = self.root.winfo_reqheight()
-        w = min(max(req_w + self._s(20), self._s(680)), sw - self._s(48))
-        h = min(max(req_h + self._s(12), self._s(650)), sh - self._s(72))
-        x = max(0, (sw - w) // 2)
-        y = max(0, (sh - h) // 2 - self._s(16))
-        self.root.geometry(f"{w}x{h}+{x}+{y}")
-        self.root.minsize(min(w, self._s(640)), min(h, self._s(600)))
-
-    # ---------------- 变量初始化 ----------------
+    # ---------------- 变量与主界面 ----------------
 
     def _init_vars(self) -> None:
-        self.var_mode = tk.StringVar(value=self.config.mode)
-        self.var_preset = tk.StringVar(value=self.config.preset_name)
-        self.var_speed = tk.StringVar(value="高效（推荐）")
-        self.var_items = tk.IntVar(value=self.config.effective_items_per_round())
-        self.var_rounds = tk.IntVar(value=self.config.rounds)
-        self.var_bonus = tk.IntVar(value=self.config.traxus_bonus_pct)
-        self.var_auto_max_buy = tk.BooleanVar(value=self.config.auto_calc_max_buy)
-        self.var_vault_used = tk.IntVar(value=self.config.vault_used_slots)
-        self.var_vault_total = tk.IntVar(value=self.config.vault_total_slots)
-        self.var_slot_size = tk.IntVar(value=self.config.item_slot_size)
-        self.var_reserve = tk.IntVar(value=self.config.vault_reserve_slots)
-        self.var_grey_only = tk.BooleanVar(value=self.config.vision_grey_rarity_only)
-        self.var_scroll_bottom = tk.BooleanVar(value=self.config.vault_scroll_to_bottom)
-        self.var_drain_all = tk.BooleanVar(value=self.config.drain_all_in_vault)
-
-        self.var_require_focus = tk.BooleanVar(value=self.config.require_window_focus)
+        mode_label = _rev(MODE_LABELS).get(self.config.mode, next(iter(MODE_LABELS)))
+        self.var_mode = tk.StringVar(value=mode_label)
+        preset = self.config.preset_name if self.config.preset_name in PRESETS else next(iter(PRESETS))
+        self.var_preset = tk.StringVar(value=preset)
         self.var_window_kw = tk.StringVar(value=self.config.window_title_keyword)
-        self.var_corner_failsafe = tk.BooleanVar(value=self.config.enable_corner_failsafe)
-
-        self.var_scheme_pill = tk.StringVar(value="")
-        self.var_estimate = tk.StringVar(value="")
+        self.var_run_status = tk.StringVar(value="待机中 · 点「开始」会自动读取保险库容量并询问花费")
         self.var_action_hint = tk.StringVar(value="")
+        self.var_preset_text = tk.StringVar(value="")
+        self.var_capacity_text = tk.StringVar(value="")
+        self.var_plan_text = tk.StringVar(value="")
         self.var_calib_badge = tk.StringVar(value="")
-        self.var_search_rect_status = tk.StringVar(value="保险库识图区：未框选")
+        self.var_calib_detail = tk.StringVar(value="")
         self.var_tpl_status = tk.StringVar(value="未截取样本")
-        self.var_run_status = tk.StringVar(value="待机中 · 校准完成后切回游戏按 F8 开始")
-        self.var_footer = tk.StringVar(value=f"作者：{APP_AUTHOR} | 鼠标: (0, 0)")
-
-        self.var_mode.trace_add("write", lambda *_: self._on_ui_param_changed())
-        self.var_items.trace_add("write", lambda *_: self._refresh_estimate())
-        self.var_rounds.trace_add("write", lambda *_: self._refresh_estimate())
-        self.var_bonus.trace_add("write", lambda *_: self._refresh_estimate())
-        for _v in (
-            self.var_auto_max_buy,
-            self.var_vault_used,
-            self.var_vault_total,
-            self.var_slot_size,
-            self.var_reserve,
-        ):
-            _v.trace_add("write", lambda *_: self._recalc_auto_max_buy())
-
-    # ---------------- 主界面布局 ----------------
+        self.var_footer = tk.StringVar(value=f"作者：{APP_AUTHOR}")
+        self.var_mode.trace_add("write", lambda *_: self._on_mode_changed())
 
     def _build_ui(self) -> None:
-        style = ttk.Style()
-        try:
-            style.theme_use("vista")
-        except Exception:
-            pass
+        self.root.configure(bg=PAPER)
+        outer = tk.Frame(self.root, bg=PAPER, padx=self._s(20), pady=self._s(16))
+        outer.pack(fill="both", expand=True)
 
-        style.configure("App.TFrame", background="#eef2f7")
-        style.configure("Card.TLabelframe", background="#ffffff", padding=(10, 6))
-        style.configure(
-            "Card.TLabelframe.Label",
-            font=("Microsoft YaHei UI", 10, "bold"),
-            foreground="#1e40af",
-            background="#eef2f7",
-        )
-        style.configure("Inner.TFrame", background="#ffffff")
-        style.configure("Inner.TLabel", background="#ffffff", foreground="#1f2937", font=("Microsoft YaHei UI", 9))
-        style.configure("Sub.TLabel", background="#ffffff", foreground="#64748b", font=("Microsoft YaHei UI", 8))
-        style.configure("AppSub.TLabel", background="#eef2f7", foreground="#64748b", font=("Microsoft YaHei UI", 8))
-        style.configure("Inner.TRadiobutton", background="#ffffff", font=("Microsoft YaHei UI", 9))
-        style.configure("Inner.TCheckbutton", background="#ffffff", font=("Microsoft YaHei UI", 9))
-        style.configure("Primary.TButton", font=("Microsoft YaHei UI", 9, "bold"), padding=(8, 5))
-        style.configure("Point.TButton", font=("Microsoft YaHei UI", 9), padding=(6, 4))
-        style.configure("BigRun.TButton", font=("Microsoft YaHei UI", 10, "bold"), padding=(12, 8))
+        head = tk.Frame(outer, bg=PAPER)
+        head.pack(fill="x")
+        tk.Label(head, text="摇篮助手", bg=PAPER, fg=INK, font=("Microsoft YaHei UI", 17, "bold")).pack(side="left")
+        tk.Label(
+            head, text="马拉松 · 摇篮经验自动转化", bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 9)
+        ).pack(side="left", padx=(self._s(10), 0), pady=(self._s(6), 0))
+        _flat_button(
+            head, "免责声明", lambda: self._show_disclaimer_dialog(require_agree=False), padx=10, pady=4
+        ).pack(side="right")
+        _flat_button(
+            head, "使用教程", lambda: self._show_tutorial_dialog(first_time=False), padx=10, pady=4
+        ).pack(side="right", padx=(0, self._s(6)))
 
-        pad = self._s(10)
-        main = ttk.Frame(self.root, style="App.TFrame", padding=(pad, pad, pad, self._s(6)))
-        main.pack(fill="both", expand=True)
+        def card(pady: Tuple[int, int] = (0, self._s(10))) -> tk.Frame:
+            frame = tk.Frame(
+                outer, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=self._s(14), pady=self._s(12)
+            )
+            frame.pack(fill="x", pady=pady)
+            return frame
 
-        # 顶部品牌与作者信息栏
-        header = ttk.Frame(main, style="App.TFrame")
-        header.pack(fill="x", pady=(0, self._s(6)))
-        ttk.Label(
-            header,
-            text=f"{APP_NAME} {APP_VERSION}",
-            background="#eef2f7",
-            foreground="#0f172a",
-            font=("Microsoft YaHei UI", 12, "bold"),
-        ).pack(side="left")
-
-        ttk.Label(
-            header,
-            text=f"  by {APP_AUTHOR}",
-            background="#eef2f7",
-            foreground="#2563eb",
-            font=("Microsoft YaHei UI", 9, "bold"),
-        ).pack(side="left", pady=(self._s(3), 0))
-
-        ttk.Button(
-            header,
-            text="📜 免责声明",
-            style="Point.TButton",
-            command=lambda: self._show_disclaimer_dialog(require_agree=False),
-        ).pack(side="right", padx=(self._s(6), 0))
-
-        admin_txt = "● 管理员" if is_admin() else "● 普通权限"
-        admin_fg = "#15803d" if is_admin() else "#b45309"
-        ttk.Label(
-            header, text=admin_txt, background="#eef2f7", foreground=admin_fg, font=("Microsoft YaHei UI", 8, "bold")
-        ).pack(side="right", pady=(self._s(3), 0))
-
-        # ---------- 第 1 步：选择方案 & 数量 ----------
-        step1 = ttk.LabelFrame(main, text="  第 1 步：选择刷取方案与数量（各方案独立记忆点位与样本）  ", style="Card.TLabelframe")
-        step1.pack(fill="x", pady=(0, self._s(6)))
-        s1 = ttk.Frame(step1, style="Inner.TFrame")
-        s1.pack(fill="x")
-
-        mode_row = ttk.Frame(s1, style="Inner.TFrame")
-        mode_row.pack(fill="x", pady=(0, self._s(4)))
-        ttk.Radiobutton(
-            mode_row, text="完整全自动（买→识图→转）", variable=self.var_mode, value="full", style="Inner.TRadiobutton"
-        ).pack(side="left", padx=(0, self._s(12)))
-        ttk.Radiobutton(
-            mode_row, text="只转化保险库", variable=self.var_mode, value="convert_only", style="Inner.TRadiobutton"
-        ).pack(side="left", padx=(0, self._s(12)))
-        ttk.Radiobutton(
-            mode_row, text="只批量购买", variable=self.var_mode, value="buy_only", style="Inner.TRadiobutton"
-        ).pack(side="left")
-
-        r1 = ttk.Frame(s1, style="Inner.TFrame")
-        r1.pack(fill="x", pady=self._s(2))
-        ttk.Label(r1, text="方案：", style="Inner.TLabel").pack(side="left")
+        # ---- 方案 / 模式 / 容量与预算 ----
+        c1 = card()
+        row1 = tk.Frame(c1, bg=CARD)
+        row1.pack(fill="x")
+        tk.Label(row1, text="方案", width=4, anchor="w", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
         preset_cb = ttk.Combobox(
-            r1, textvariable=self.var_preset, values=list(PRESETS.keys()), state="readonly", width=38
+            row1, textvariable=self.var_preset, values=list(PRESETS), state="readonly", font=("Microsoft YaHei UI", 9)
         )
-        preset_cb.pack(side="left", padx=(self._s(2), self._s(10)))
+        preset_cb.pack(side="left", fill="x", expand=True, padx=(self._s(6), 0))
         preset_cb.bind("<<ComboboxSelected>>", self._on_preset_selected)
 
-        ttk.Label(r1, text="速度：", style="Inner.TLabel").pack(side="left")
-        speed_cb = ttk.Combobox(
-            r1, textvariable=self.var_speed, values=list(SPEED_PROFILES.keys()), state="readonly", width=14
+        row2 = tk.Frame(c1, bg=CARD)
+        row2.pack(fill="x", pady=(self._s(8), 0))
+        tk.Label(row2, text="模式", width=4, anchor="w", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        mode_cb = ttk.Combobox(
+            row2, textvariable=self.var_mode, values=list(MODE_LABELS.keys()), state="readonly", width=40,
+            font=("Microsoft YaHei UI", 9),
         )
-        speed_cb.pack(side="left")
-        speed_cb.bind("<<ComboboxSelected>>", self._on_speed_selected)
+        mode_cb.pack(side="left", padx=(self._s(6), 0))
 
-        # 方案特性胶囊提示条
-        pill_bar = tk.Label(
-            s1,
-            textvariable=self.var_scheme_pill,
-            bg="#eff6ff",
-            fg="#1e40af",
-            anchor="w",
-            padx=8,
-            pady=3,
-            font=("Microsoft YaHei UI", 8, "bold"),
-        )
-        pill_bar.pack(fill="x", pady=(self._s(3), self._s(2)))
-
-        r2 = ttk.Frame(s1, style="Inner.TFrame")
-        r2.pack(fill="x", pady=self._s(2))
-        ttk.Label(r2, text="每轮件数：", style="Inner.TLabel").pack(side="left")
-        self.sp_items = ttk.Spinbox(r2, from_=1, to=500, textvariable=self.var_items, width=5)
-        self.sp_items.pack(side="left", padx=(0, self._s(10)))
-        ttk.Label(r2, text="轮数：", style="Inner.TLabel").pack(side="left")
-        ttk.Spinbox(r2, from_=1, to=999, textvariable=self.var_rounds, width=5).pack(side="left", padx=(0, self._s(10)))
-        ttk.Label(r2, text="Traxus武器加成：", style="Inner.TLabel").pack(side="left")
-        self.cb_bonus = ttk.Combobox(r2, textvariable=self.var_bonus, values=[0, 20, 50], state="readonly", width=4)
-        self.cb_bonus.pack(side="left")
-        ttk.Label(r2, text="%", style="Inner.TLabel").pack(side="left", padx=(self._s(2), self._s(10)))
-        ttk.Label(
-            r2,
-            textvariable=self.var_estimate,
-            background="#ffffff",
-            foreground="#15803d",
+        info = tk.Frame(c1, bg="#eff6ff", padx=self._s(10), pady=self._s(8))
+        info.pack(fill="x", pady=(self._s(10), 0))
+        tk.Label(
+            info, textvariable=self.var_preset_text, bg="#eff6ff", fg="#1e3a8a", anchor="w", justify="left",
             font=("Microsoft YaHei UI", 9, "bold"),
-        ).pack(side="left")
-
-        r2b = ttk.Frame(s1, style="Inner.TFrame")
-        r2b.pack(fill="x", pady=self._s(2))
-        ttk.Checkbutton(
-            r2b,
-            text="🧮 自动算满空位：",
-            variable=self.var_auto_max_buy,
-            style="Inner.TCheckbutton",
-            command=self._on_toggle_auto_max_buy,
-        ).pack(side="left", padx=(0, self._s(4)))
-        ttk.Label(r2b, text="已占", style="Inner.TLabel").pack(side="left")
-        ttk.Spinbox(r2b, from_=0, to=999, textvariable=self.var_vault_used, width=4).pack(side="left", padx=2)
-        ttk.Label(r2b, text="/ 上限", style="Inner.TLabel").pack(side="left")
-        ttk.Spinbox(r2b, from_=10, to=999, textvariable=self.var_vault_total, width=4).pack(side="left", padx=2)
-        ttk.Label(r2b, text="单件占格", style="Inner.TLabel").pack(side="left", padx=(self._s(6), 0))
-        ttk.Combobox(r2b, textvariable=self.var_slot_size, values=[1, 2, 4], state="readonly", width=2).pack(
-            side="left", padx=2
-        )
-        ttk.Label(r2b, text="预留", style="Inner.TLabel").pack(side="left", padx=(self._s(6), 0))
-        ttk.Spinbox(r2b, from_=0, to=50, textvariable=self.var_reserve, width=3).pack(side="left", padx=2)
-        ttk.Button(
-            r2b, text="读取屏幕容量", style="Point.TButton", command=self._ocr_capacity_now
-        ).pack(side="right")
-
-        r3 = ttk.Frame(s1, style="Inner.TFrame")
-        r3.pack(fill="x", pady=(self._s(2), 0))
-        ttk.Checkbutton(
-            r3,
-            text="🛡 灰装安全锁(防误拆)",
-            variable=self.var_grey_only,
-            style="Inner.TCheckbutton",
-            command=self._save_config,
-        ).pack(side="left", padx=(0, self._s(10)))
-        ttk.Checkbutton(
-            r3,
-            text="从顶到底逐屏扫",
-            variable=self.var_scroll_bottom,
-            style="Inner.TCheckbutton",
-            command=self._save_config,
-        ).pack(side="left", padx=(0, self._s(10)))
-        ttk.Checkbutton(
-            r3,
-            text="单轮清仓+末轮复查零残留",
-            variable=self.var_drain_all,
-            style="Inner.TCheckbutton",
-            command=self._save_config,
-        ).pack(side="left")
-
-        ttk.Label(
-            s1, textvariable=self.var_action_hint, style="Sub.TLabel", wraplength=self._s(640), justify="left"
-        ).pack(anchor="w", pady=(self._s(2), 0))
-
-        # ---------- 第 2 步：识图框选与 6 点校准 ----------
-        step2 = ttk.LabelFrame(main, text="  第 2 步：框选识图与按钮校准  ", style="Card.TLabelframe")
-        step2.pack(fill="x", pady=(0, self._s(6)))
-        s2 = ttk.Frame(step2, style="Inner.TFrame")
-        s2.pack(fill="x")
-
-        self.lbl_calib_badge = ttk.Label(
-            s2, textvariable=self.var_calib_badge, background="#ffffff", font=("Microsoft YaHei UI", 9, "bold")
-        )
-        self.lbl_calib_badge.pack(anchor="w", pady=(0, self._s(5)))
-
-        mid_body = ttk.Frame(s2, style="Inner.TFrame")
-        mid_body.pack(fill="x")
-
-        thumb_col = ttk.Frame(mid_body, style="Inner.TFrame", padding=(0, 0, self._s(10), 0))
-        thumb_col.pack(side="left", anchor="n")
-        self.lbl_thumb = tk.Label(
-            thumb_col,
-            text="未截取\n目标样本",
-            width=12,
-            height=5,
-            bg="#0f172a",
-            fg="#94a3b8",
-            relief="solid",
-            bd=1,
+        ).pack(fill="x")
+        tk.Label(
+            info, textvariable=self.var_capacity_text, bg="#eff6ff", fg="#1d4ed8", anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 10, "bold"),
+        ).pack(fill="x", pady=(self._s(3), 0))
+        tk.Label(
+            info, textvariable=self.var_plan_text, bg="#eff6ff", fg="#475569", anchor="w", justify="left",
             font=("Microsoft YaHei UI", 8),
+        ).pack(fill="x", pady=(self._s(2), 0))
+
+        # ---- 开始 / 停止 ----
+        run_row = tk.Frame(outer, bg=PAPER)
+        run_row.pack(fill="x", pady=(0, self._s(6)))
+        self.btn_start = _flat_button(
+            run_row, "▶ 开始 (F8)", self._on_hotkey_f8, primary=True,
+            font=("Microsoft YaHei UI", 11, "bold"), padx=22, pady=11,
         )
-        self.lbl_thumb.pack()
-        ttk.Label(thumb_col, textvariable=self.var_tpl_status, style="Sub.TLabel", justify="center").pack(
-            pady=(self._s(2), 0)
-        )
-
-        right_col = ttk.Frame(mid_body, style="Inner.TFrame")
-        right_col.pack(side="left", fill="both", expand=True)
-
-        tools_grid = ttk.Frame(right_col, style="Inner.TFrame")
-        tools_grid.pack(fill="x", pady=(0, self._s(4)))
-        for c in range(3):
-            tools_grid.columnconfigure(c, weight=1, uniform="toolcol")
-
-        ttk.Button(
-            tools_grid, text="✂ 拖框截目标样本", style="Primary.TButton", command=self._snip_target_template
-        ).grid(row=0, column=0, sticky="we", padx=(0, self._s(4)), pady=(0, self._s(4)))
-        ttk.Button(
-            tools_grid, text="✂ 拖框保险库区域", style="Point.TButton", command=self._snip_vault_search_area
-        ).grid(row=0, column=1, sticky="we", padx=(0, self._s(4)), pady=(0, self._s(4)))
-        ttk.Button(
-            tools_grid, text="📂 导入截图文件", style="Point.TButton", command=self._import_template_file
-        ).grid(row=0, column=2, sticky="we", pady=(0, self._s(4)))
-
-        ttk.Button(
-            tools_grid, text="🔍 测试识图(不按C)", style="Primary.TButton", command=self._test_vision_now
-        ).grid(row=1, column=0, sticky="we", padx=(0, self._s(4)))
-        ttk.Button(
-            tools_grid, text="🎯 补录未完成按钮", style="Point.TButton", command=self._start_missing_points_wizard
-        ).grid(row=1, column=1, sticky="we", padx=(0, self._s(4)))
-        ttk.Button(
-            tools_grid, text="⚙ 高级微调", style="Point.TButton", command=self._open_advanced_dialog
-        ).grid(row=1, column=2, sticky="we")
-
-        ttk.Label(right_col, textvariable=self.var_search_rect_status, style="Sub.TLabel").pack(
-            anchor="w", pady=(self._s(2), self._s(4))
-        )
-
-        ttk.Label(right_col, text="单点按钮校准（切方案时共享公共标签，仅需录该方案的「目标商品」和「分类图标」）：", style="Sub.TLabel").pack(
-            anchor="w", pady=(0, self._s(2))
-        )
-        pts_grid = ttk.Frame(right_col, style="Inner.TFrame")
-        pts_grid.pack(fill="x")
-        for c in range(3):
-            pts_grid.columnconfigure(c, weight=1, uniform="ptcol")
-
-        for idx, key in enumerate(POINT_KEYS_ORDER):
-            r_idx, c_idx = divmod(idx, 3)
-            btn = ttk.Button(
-                pts_grid,
-                text="○ ...",
-                style="Point.TButton",
-                command=lambda k=key: self._start_single_point_by_key(k),
-            )
-            btn.grid(
-                row=r_idx,
-                column=c_idx,
-                sticky="we",
-                padx=(0, self._s(4) if c_idx < 2 else 0),
-                pady=(0, self._s(3) if r_idx == 0 else 0),
-            )
-            self._point_buttons[key] = btn
-
-        # ---------- 第 3 步：一键运行 ----------
-        step3 = ttk.LabelFrame(main, text="  第 3 步：开始运行  ", style="Card.TLabelframe")
-        step3.pack(fill="x", pady=(0, self._s(6)))
-        s3 = ttk.Frame(step3, style="Inner.TFrame")
-        s3.pack(fill="x")
-
-        run_row = ttk.Frame(s3, style="Inner.TFrame")
-        run_row.pack(fill="x", pady=(0, self._s(4)))
-        self.btn_start = ttk.Button(
-            run_row, text="▶ 开始全自动运行 (F8)", style="BigRun.TButton", command=self._on_hotkey_f8
-        )
-        self.btn_start.pack(side="left", fill="x", expand=True, padx=(0, self._s(6)))
-
-        self.btn_stop = ttk.Button(
-            run_row, text="⏹ 紧急停止 (F9)", style="BigRun.TButton", command=self._on_hotkey_f9
+        self.btn_start.pack(side="left", fill="x", expand=True, padx=(0, self._s(8)))
+        self.btn_stop = _flat_button(
+            run_row, "⏹ 停止 (F9)", self._on_hotkey_f9,
+            font=("Microsoft YaHei UI", 10, "bold"), padx=18, pady=11,
         )
         self.btn_stop.pack(side="left")
+        tk.Label(
+            outer, textvariable=self.var_run_status, bg=PAPER, fg="#0f4c81", anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 9, "bold"), wraplength=self._s(570),
+        ).pack(fill="x", pady=(0, self._s(8)))
 
-        safe_row = ttk.Frame(s3, style="Inner.TFrame")
-        safe_row.pack(fill="x", pady=(0, self._s(2)))
-        ttk.Checkbutton(
-            safe_row, text="切屏自动暂停", variable=self.var_require_focus, style="Inner.TCheckbutton"
-        ).pack(side="left", padx=(0, self._s(12)))
-        ttk.Checkbutton(
-            safe_row, text="鼠标甩左上角(0,0)急停", variable=self.var_corner_failsafe, style="Inner.TCheckbutton"
-        ).pack(side="left", padx=(0, self._s(12)))
-        ttk.Label(
-            safe_row,
-            textvariable=self.var_run_status,
-            background="#ffffff",
-            foreground="#0f4c81",
-            font=("Microsoft YaHei UI", 8, "bold"),
-        ).pack(side="right")
-
-        # 运行与诊断日志
-        log_frame = ttk.LabelFrame(main, text=f"  运行与诊断日志（作者：{APP_AUTHOR} · 风险自负）  ", style="Card.TLabelframe")
-        log_frame.pack(fill="both", expand=True)
-
-        log_inner = ttk.Frame(log_frame, style="Inner.TFrame")
-        log_inner.pack(fill="both", expand=True)
-
-        self.log_text = tk.Text(
-            log_inner, height=6, wrap="word", state="disabled", font=("Consolas", 8), bg="#f8fafc", relief="flat"
+        # ---- 校准工具 ----
+        c2 = card()
+        self.lbl_calib_badge = tk.Label(
+            c2, textvariable=self.var_calib_badge, bg=CARD, fg=INK, anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 9, "bold"),
         )
-        sb = ttk.Scrollbar(log_inner, orient="vertical", command=self.log_text.yview)
+        self.lbl_calib_badge.pack(fill="x")
+        tk.Label(
+            c2, textvariable=self.var_calib_detail, bg=CARD, fg=MUTED, anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 8),
+        ).pack(fill="x", pady=(self._s(3), self._s(8)))
+        _flat_button(
+            c2, "一键录入全部位置（按提示 F6 录点 / F5 拖框）", self._start_guide,
+            primary=True, padx=10, pady=9,
+        ).pack(fill="x", pady=(0, self._s(6)))
+        tools = tk.Frame(c2, bg=CARD)
+        tools.pack(fill="x")
+        for col in range(4):
+            tools.columnconfigure(col, weight=1, uniform="tool")
+        tool_buttons = [
+            ("测试识图", self._test_vision_now),
+            ("导入样本", self._import_template_file),
+            ("高级设置", self._open_advanced_dialog),
+            ("清空日志", self._clear_log),
+        ]
+        for i, (text, fn) in enumerate(tool_buttons):
+            btn = _flat_button(tools, text, fn, padx=8, pady=6)
+            btn.grid(
+                row=0, column=i, sticky="we",
+                padx=(0, self._s(5) if i < 3 else 0),
+            )
+        tk.Label(
+            c2, textvariable=self.var_action_hint, bg=CARD, fg=MUTED, anchor="w", justify="left",
+            font=("Microsoft YaHei UI", 8), wraplength=self._s(560),
+        ).pack(fill="x", pady=(self._s(4), 0))
+
+        # ---- 日志 ----
+        c3 = tk.Frame(
+            outer, bg=CARD, highlightbackground=BORDER, highlightthickness=1, padx=self._s(12), pady=self._s(8)
+        )
+        c3.pack(fill="both", expand=True)
+        tk.Label(c3, text="运行日志", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8, "bold")).pack(anchor="w")
+        log_box = tk.Frame(c3, bg=CARD)
+        log_box.pack(fill="both", expand=True, pady=(self._s(4), 0))
+        self.log_text = tk.Text(
+            log_box, height=7, wrap="word", state="disabled", font=("Consolas", 9),
+            bg="#f8fafc", fg="#334155", relief="flat", padx=6, pady=4,
+        )
+        sb = ttk.Scrollbar(log_box, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=sb.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
-        # 底部状态条
-        footer = ttk.Frame(self.root, style="App.TFrame", padding=(pad, 0, pad, self._s(6)))
-        footer.pack(fill="x", side="bottom")
-        ttk.Label(footer, textvariable=self.var_footer, style="AppSub.TLabel").pack(side="left")
-        ttk.Button(footer, text="清空日志", command=self._clear_log).pack(side="right", padx=(self._s(8), 0))
-        ttk.Label(footer, text="F6 录点 | F8 开始/暂停 | F9 急停", style="AppSub.TLabel").pack(side="right")
+        footer = tk.Frame(outer, bg=PAPER)
+        footer.pack(fill="x", pady=(self._s(6), 0))
+        tk.Label(
+            footer, text="F5 框选 · F6 录点 · F7 四点引导 · F8 开始/暂停 · F9 急停 · 鼠标甩左上角急停",
+            bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(side="left")
+        tk.Label(footer, textvariable=self.var_footer, bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+            side="right"
+        )
+
+        self.root.update_idletasks()
+        sw, sh = get_screen_size()
+        w = min(max(self._s(600), self.root.winfo_reqwidth() + self._s(10)), max(480, sw - 20))
+        h = min(max(self._s(600), self.root.winfo_reqheight() + self._s(10)), max(420, sh - 60))
+        self.root.geometry(f"{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h) // 2)}")
+
+    # ---------------- 配置同步 ----------------
+
+    def _sync_ui_from_config(self) -> None:
+        self._suppress_trace = True
+        try:
+            self.var_mode.set(_rev(MODE_LABELS).get(self.config.mode, next(iter(MODE_LABELS))))
+            if self.config.preset_name in PRESETS:
+                self.var_preset.set(self.config.preset_name)
+            self.var_window_kw.set(self.config.window_title_keyword)
+        finally:
+            self._suppress_trace = False
+        self._refresh_capacity_text()
+        self._refresh_calib_summary()
+
+    def _collect_config(self, dry_run: bool = False) -> MacroConfig:
+        cfg = MacroConfig.from_dict(self.config.to_dict())
+        if hasattr(self, "var_mode"):
+            cfg.mode = MODE_LABELS.get(self.var_mode.get(), cfg.mode)
+        meta = cfg.get_preset_meta()
+        cfg.base_xp_per_item = int(meta["base_xp_per_item"])
+        cfg.cost_per_item = int(meta["cost_per_item"])
+        cfg.cost_unit = str(meta["cost_unit"])
+        if not meta.get("supports_traxus", False):
+            cfg.traxus_bonus_pct = 0
+        if hasattr(self, "var_window_kw"):
+            cfg.window_title_keyword = self.var_window_kw.get().strip() or "Marathon"
+        cfg.vault_scan_mode = "vision"
+        cfg.dry_run = dry_run
+        cfg.round_targets = []
+        return cfg
+
+    def _save_config(self) -> None:
+        try:
+            self.config = self._collect_config(dry_run=False)
+            self.config.save(CONFIG_PATH)
+        except Exception:
+            pass
+
+    def _on_mode_changed(self) -> None:
+        if self._suppress_trace:
+            return
+        self.config.mode = MODE_LABELS.get(self.var_mode.get(), "full")
+        self._refresh_capacity_text()
+        self._refresh_calib_summary()
+
+    def _on_preset_selected(self, _evt: object = None) -> None:
+        new_name = self.var_preset.get()
+        if new_name == self.config.preset_name or new_name not in PRESETS:
+            return
+        self._cancel_calibration()
+        self.config = self._collect_config(dry_run=False)
+        self.config.switch_scheme(new_name)
+        self.config.save(CONFIG_PATH)
+        self._sync_ui_from_config()
+        meta = self.config.get_preset_meta()
+        self._append_log(
+            f"🔄 已切换方案：【{meta['item_label']}】| 单件占 {self.config.item_slot_size} 格 | "
+            f"分类：{meta['category_label']}"
+        )
+
+    def _refresh_capacity_text(self) -> None:
+        if not hasattr(self, "var_capacity_text"):
+            return
+        cfg = self.config
+        meta = cfg.get_preset_meta()
+        used = max(0, int(cfg.vault_used_slots))
+        total = max(1, int(cfg.vault_total_slots))
+        free = max(0, total - used)
+        slot = max(1, int(cfg.item_slot_size))
+        cost = max(1, int(cfg.cost_per_item))
+        unit = cfg.cost_unit or "信用点"
+        xp = cfg.estimated_xp_per_item()
+        bonus = cfg.traxus_bonus_pct if meta.get("supports_traxus") else 0
+        bonus_txt = f"（含 Traxus +{bonus}%）" if bonus else ""
+        self.var_preset_text.set(
+            f"{meta['item_label']} · {cost} {unit} → {xp} 经验/件{bonus_txt} · 占 {slot} 格"
+        )
+        if cfg.mode == "convert_only":
+            self.var_capacity_text.set("仅转化库存 · 不读取仓库容量")
+            self.var_plan_text.set("直接开始转化，不购买、不读取余额、不消耗信用点")
+            return
+        max_items = cfg.compute_max_buy_count()
+        if cfg.mode == "queue_test":
+            max_items = min(10, max_items)
+        if max_items > 0:
+            self.var_capacity_text.set(f"保险库 {used}/{total} · 空 {free} 格 · 本轮最多 {max_items} 件")
+        else:
+            self.var_capacity_text.set(f"保险库 {used}/{total} · 空 {free} 格 · 没有空位")
+        if cfg.mode == "queue_test":
+            self.var_plan_text.set(
+                f"仅入队测试：1 轮最多 {max_items} 件（不转换）· 开始前自动重读仓库容量"
+            )
+            return
+        balance = max(0, int(cfg.last_credit_balance))
+        if balance > 0 and max_items > 0:
+            default_r, max_r = cfg.credit_round_bounds(balance, max_items)
+            spent, targets, total, remain = cfg.plan_rounds(default_r, balance, max_items)
+            self.var_plan_text.set(
+                f"上次余额 {balance:,} · 保留 {cfg.credit_reserve:,} → 默认 {default_r} 轮"
+                f"（{total} 件 / 预计 +{total * xp:,} 经验，剩 {remain:,}）"
+                " · 开始前自动重读容量与余额"
+            )
+        else:
+            self.var_plan_text.set(
+                f"开始前自动读取仓库容量与余额，按保留 {cfg.credit_reserve:,} 计算轮数（可加减调整）"
+            )
+
+    def _refresh_estimate(self) -> None:
+        self._refresh_capacity_text()
+
+    def _recalc_auto_max_buy(self) -> None:
+        self._refresh_capacity_text()
+
+    def _refresh_template_preview(self) -> None:
+        self._refresh_calib_summary()
+
+    def _refresh_calib_summary(self) -> None:
+        try:
+            cfg = self._collect_config()
+        except Exception:
+            return
+        meta = cfg.get_preset_meta()
+        errors = cfg.validate(base_dir=APP_DIR)
+        if not errors and cfg.uses_client_points():
+            ref = cfg.vault_search_top_left if cfg.mode != "buy_only" else cfg.armory_item_point
+            try:
+                cfg.for_window((0, 0, ref.client_width, ref.client_height))
+            except ValueError as exc:
+                errors.append(str(exc))
+        if not errors:
+            self.var_calib_badge.set(f"● {meta['item_label']} · 校准就绪")
+            self.lbl_calib_badge.configure(fg="#15803d")
+        else:
+            self.var_calib_badge.set(f"● 还有 {len(errors)} 项未完成：{errors[0]}")
+            self.lbl_calib_badge.configure(fg="#dc2626")
+
+        rx, ry, rw, rh = cfg.get_search_rect()
+        tpl_path = cfg.resolve_template_path(APP_DIR)
+        if tpl_path.exists():
+            try:
+                img = RGBImage.load_ppm(tpl_path)
+                sat = badge_max_saturation(img, 0, 0, img.width, img.height)
+                tpl_txt = f"样本 {img.width}×{img.height} " + ("灰装✔" if sat <= 52 else f"彩色({sat})⚠")
+            except Exception:
+                tpl_txt = "样本读取失败"
+        else:
+            tpl_txt = "样本未截取"
+        rect_txt = f"识图区 {rw}×{rh}" if rw >= 40 and rh >= 40 else "识图区未框选"
+        bx, by, bw, bh = cfg.get_credit_ocr_rect()
+        bal_txt = f"余额区 {bw}×{bh}" if bw >= 12 and bh >= 8 else "余额区未框选(按比例默认)"
+        steps = get_calibration_steps(cfg)
+        points = sum(1 for key, _, _ in steps if getattr(cfg, key).is_valid())
+        self.var_calib_detail.set(f"{tpl_txt} · {rect_txt} · {bal_txt} · 点位 {points}/{len(steps)}")
+
+        confirm_short = {
+            "smart_confirm": "绿按钮长按左键+自动补长按C",
+            "hold_lmb": "绿按钮长按左键",
+            "hold_key": f"长按 {cfg.converter_confirm_key.upper()}",
+        }.get(cfg.converter_confirm_mode, cfg.converter_confirm_mode)
+        self.var_action_hint.set(
+            f"购买：{_rev(BUY_MODE_LABELS).get(cfg.buy_action_mode, cfg.buy_action_mode)} | "
+            f"最终确认：{confirm_short} | 回放 {cfg.replay_speed:g}× · 界面切换 {cfg.replay_ui_delay_sec:.2f}s · "
+            f"滚动 {cfg.replay_scroll_settle_sec:.2f}s"
+        )
+        if not self.engine.is_running:
+            self.btn_start.configure(text="▶ 开始 (F8)")
+
+    def _on_engine_capacity(self, used: int, total: int) -> None:
+        self.config.vault_used_slots = max(0, int(used))
+        self.config.vault_total_slots = max(1, int(total))
+        self._refresh_capacity_text()
+        try:
+            self.config.save(CONFIG_PATH)
+        except Exception:
+            pass
 
     # ---------------- 免责声明弹窗 ----------------
 
@@ -764,7 +794,6 @@ class MarathonSimpleApp:
 
         box = ttk.Frame(dlg, padding=self._s(14))
         box.pack(fill="both", expand=True)
-
         ttk.Label(
             box,
             text=f"// 终端接入：{APP_AUTHOR} · 免责声明",
@@ -774,7 +803,6 @@ class MarathonSimpleApp:
 
         txt_wrap = ttk.Frame(box)
         txt_wrap.pack(fill="both", expand=True, pady=(0, self._s(10)))
-
         txt = tk.Text(
             txt_wrap,
             width=62,
@@ -798,22 +826,27 @@ class MarathonSimpleApp:
 
         btn_bar = ttk.Frame(box)
         btn_bar.pack(fill="x")
-
         if require_agree:
             def _agree() -> None:
                 self.config.disclaimer_accepted = True
                 self._save_config()
                 dlg.destroy()
+                if not getattr(self.config, "tutorial_seen", False):
+                    self.root.after(150, lambda: self._show_tutorial_dialog(first_time=True))
 
             def _decline() -> None:
                 dlg.destroy()
                 self._on_close()
 
             dlg.protocol("WM_DELETE_WINDOW", _decline)
-            ttk.Button(btn_bar, text="同意并继续（我自负风险）", style="Primary.TButton", command=_agree).pack(side="right")
+            ttk.Button(btn_bar, text="同意并继续（我自负风险）", style="Primary.TButton", command=_agree).pack(
+                side="right"
+            )
             ttk.Button(btn_bar, text="退出，我还是手点吧", command=_decline).pack(side="right", padx=(0, self._s(8)))
         else:
-            ttk.Button(btn_bar, text="知道了，杜兰达尔", style="Primary.TButton", command=dlg.destroy).pack(side="right")
+            ttk.Button(btn_bar, text="知道了，杜兰达尔", style="Primary.TButton", command=dlg.destroy).pack(
+                side="right"
+            )
 
         dlg.update_idletasks()
         sw, sh = get_screen_size()
@@ -821,316 +854,94 @@ class MarathonSimpleApp:
         wh = min(dlg.winfo_reqheight() + self._s(16), sh - self._s(80))
         dlg.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
 
-    # ---------------- 动态点位描述（按当前方案变化） ----------------
+    # ---------------- 使用教程弹窗 ----------------
 
-    def _point_spec(self, key: str) -> Tuple[str, str]:
-        meta = self.config.get_preset_meta()
-        mapping = {
-            "armory_tab_point": ("军械库标签", "把鼠标移到顶部【军械库】标签上，按 F6"),
-            "armory_item_point": (meta["item_label"], meta["item_prompt"]),
-            "vault_tab_point": ("保险库标签", "把鼠标移到顶部【保险库】标签上，按 F6"),
-            "vault_category_point": (meta["category_label"], meta["category_prompt"]),
-            "converter_icon_point": ("物质转化器", "把鼠标移到左上角【物质转换器】标签上，按 F6"),
-            "converter_confirm_point": ("绿色转换按钮", "把鼠标移到左下角绿色【转换物品】大按钮上，按 F6"),
-        }
-        return mapping[key]
-
-    # ---------------- 配置同步与多方案切换 ----------------
-
-    def _sync_ui_from_config(self) -> None:
-        self._suppress_trace = True
+    def _show_tutorial_dialog(self, first_time: bool = False) -> None:
+        dlg = tk.Toplevel(self.root)
+        dlg.title(TUTORIAL_TITLE)
+        dlg.configure(bg=PAPER)
         try:
-            self.var_mode.set(self.config.mode)
-            if self.config.preset_name in PRESETS:
-                self.var_preset.set(self.config.preset_name)
-            self.var_items.set(self.config.effective_items_per_round())
-            self.var_rounds.set(self.config.rounds)
-            self.var_bonus.set(self.config.traxus_bonus_pct)
-            self.var_auto_max_buy.set(self.config.auto_calc_max_buy)
-            self.var_vault_used.set(self.config.vault_used_slots)
-            self.var_vault_total.set(self.config.vault_total_slots)
-            self.var_slot_size.set(self.config.item_slot_size)
-            self.var_reserve.set(self.config.vault_reserve_slots)
-            self.var_grey_only.set(self.config.vision_grey_rarity_only)
-            self.var_scroll_bottom.set(self.config.vault_scroll_to_bottom)
-            self.var_drain_all.set(self.config.drain_all_in_vault)
-            self.var_require_focus.set(self.config.require_window_focus)
-            self.var_window_kw.set(self.config.window_title_keyword)
-            self.var_corner_failsafe.set(self.config.enable_corner_failsafe)
-
-            matched_speed = "高效（推荐）"
-            for name, prof in SPEED_PROFILES.items():
-                if abs(self.config.buy_interval_sec - prof["buy_interval_sec"]) < 0.02:
-                    matched_speed = name
-                    break
-            self.var_speed.set(matched_speed)
-
-            supports_traxus = bool(self.config.get_preset_meta().get("supports_traxus", False))
-            self.cb_bonus.configure(state="readonly" if supports_traxus else "disabled")
-            if not supports_traxus:
-                self.var_bonus.set(0)
-        finally:
-            self._suppress_trace = False
-
-        self._on_toggle_auto_max_buy(save=False)
-        self._refresh_estimate()
-        self._refresh_template_preview()
-        self._refresh_calib_summary()
-
-    def _collect_config(self, dry_run: bool = False) -> MacroConfig:
-        cfg = MacroConfig.from_dict(self.config.to_dict())
-        cfg.mode = self.var_mode.get()
-        cfg.preset_name = self.var_preset.get()
-        meta = cfg.get_preset_meta()
-        cfg.base_xp_per_item = int(meta["base_xp_per_item"])
-        cfg.cost_per_item = int(meta["cost_per_item"])
-        cfg.cost_unit = str(meta["cost_unit"])
-        cfg.items_per_round = max(1, int(self.var_items.get()))
-        cfg.rounds = max(1, int(self.var_rounds.get()))
-        cfg.traxus_bonus_pct = int(self.var_bonus.get()) if meta.get("supports_traxus", False) else 0
-        cfg.auto_calc_max_buy = bool(self.var_auto_max_buy.get())
-        cfg.vault_used_slots = max(0, int(self.var_vault_used.get()))
-        cfg.vault_total_slots = max(1, int(self.var_vault_total.get()))
-        cfg.item_slot_size = max(1, int(self.var_slot_size.get()))
-        cfg.vault_reserve_slots = max(0, int(self.var_reserve.get()))
-        cfg.vision_grey_rarity_only = bool(self.var_grey_only.get())
-        cfg.vault_scroll_to_bottom = bool(self.var_scroll_bottom.get())
-        cfg.drain_all_in_vault = bool(self.var_drain_all.get())
-        cfg.require_window_focus = bool(self.var_require_focus.get())
-        cfg.window_title_keyword = self.var_window_kw.get().strip() or "Marathon"
-        cfg.enable_corner_failsafe = bool(self.var_corner_failsafe.get())
-        cfg.vault_scan_mode = "vision"
-        cfg.dry_run = dry_run
-        return cfg
-
-    def _save_config(self) -> None:
-        try:
-            self.config = self._collect_config(dry_run=False)
-            self.config.save(CONFIG_PATH)
+            dlg.attributes("-topmost", True)
         except Exception:
             pass
+        sw, sh = get_screen_size()
+        ww = min(self._s(780), max(self._s(520), sw - self._s(80)))
+        wh = min(self._s(720), max(self._s(420), sh - self._s(100)))
 
-    def _on_ui_param_changed(self) -> None:
-        if self._suppress_trace:
-            return
-        self._refresh_calib_summary()
+        pad = tk.Frame(dlg, bg=PAPER, padx=self._s(18), pady=self._s(14))
+        pad.pack(fill="both", expand=True)
+        head = tk.Frame(pad, bg=PAPER)
+        head.pack(fill="x", pady=(0, self._s(8)))
+        tk.Label(head, text=TUTORIAL_TITLE, bg=PAPER, fg=INK, font=("Microsoft YaHei UI", 15, "bold")).pack(side="left")
+        tk.Label(
+            head, text=f"v{APP_VERSION} · {APP_AUTHOR}", bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 8)
+        ).pack(side="right", pady=(self._s(6), 0))
 
-    def _on_preset_selected(self, _evt: object = None) -> None:
-        new_name = self.var_preset.get()
-        if new_name == self.config.preset_name:
-            return
-        # 先把旧方案的当前 UI 数值写回，再切换到新方案独立档案
-        self.config = self._collect_config(dry_run=False)
-        self.config.switch_scheme(new_name)
-        self.config.save(CONFIG_PATH)
-        self._sync_ui_from_config()
-        meta = self.config.get_preset_meta()
-        self._append_log(
-            f"🔄 已切换方案：【{meta['item_label']}】| 单件占 {self.config.item_slot_size} 格 | "
-            f"转换器满载 {self.config.effective_convert_batch_size()} 件/批 | 分类：{meta['category_label']}"
+        box = tk.Frame(pad, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
+        box.pack(fill="both", expand=True)
+        txt = tk.Text(
+            box, wrap="word", font=("Microsoft YaHei UI", 10), bg=CARD, fg="#1f2937",
+            relief="flat", padx=self._s(14), pady=self._s(10), spacing1=2, spacing3=4, cursor="arrow",
         )
+        sb = ttk.Scrollbar(box, orient="vertical", command=txt.yview)
+        txt.configure(yscrollcommand=sb.set)
+        txt.tag_configure(
+            "h", font=("Microsoft YaHei UI", 11, "bold"), foreground="#1e40af",
+            spacing1=self._s(10), spacing3=self._s(4),
+        )
+        for title, body in TUTORIAL_SECTIONS:
+            txt.insert("end", title + "\n", ("h",))
+            txt.insert("end", body.strip() + "\n\n")
+        txt.configure(state="disabled")
+        txt.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
 
-    def _on_speed_selected(self, _evt: object = None) -> None:
-        prof = SPEED_PROFILES.get(self.var_speed.get())
-        if not prof:
-            return
-        for k, v in prof.items():
-            if hasattr(self.config, k):
-                setattr(self.config, k, v)
-        self._save_config()
-        self._append_log(f"⚡ 已切换操作速度：{self.var_speed.get()}")
-
-    def _on_toggle_auto_max_buy(self, save: bool = True) -> None:
-        is_auto = bool(self.var_auto_max_buy.get())
-        self.sp_items.configure(state="disabled" if is_auto else "normal")
-        self._recalc_auto_max_buy()
-        if save:
-            self._save_config()
-
-    def _recalc_auto_max_buy(self) -> None:
-        if self._suppress_trace:
-            return
-        try:
-            slot_sz = max(1, int(self.var_slot_size.get()))
-            # 当用户手动改「单件占格」时，同步给出最佳满载批数
-            if slot_sz != self.config.item_slot_size:
-                self.config.item_slot_size = slot_sz
-                self.config.convert_batch_size = 8 if slot_sz >= 4 else (16 if slot_sz == 2 else 40)
-        except Exception:
-            return
-
-        if self.var_auto_max_buy.get():
+        def _close() -> None:
             try:
-                used = max(0, int(self.var_vault_used.get()))
-                total = max(1, int(self.var_vault_total.get()))
-                reserve = max(0, int(self.var_reserve.get()))
+                if first_time and not getattr(self.config, "tutorial_seen", False):
+                    self.config.tutorial_seen = True
+                    self.config.save(CONFIG_PATH)
             except Exception:
-                return
-            free = max(0, total - used - reserve)
-            count = free // slot_sz
-            if self.config.max_buy_cap_per_round > 0:
-                count = min(count, self.config.max_buy_cap_per_round)
-            if count > 0 and self.var_items.get() != count:
-                self.var_items.set(count)
-        self._refresh_estimate()
-        self._refresh_calib_summary()
+                pass
+            dlg.destroy()
 
-    def _on_engine_capacity(self, used: int, total: int) -> None:
-        self._suppress_trace = True
-        try:
-            self.var_vault_used.set(used)
-            self.var_vault_total.set(total)
-        finally:
-            self._suppress_trace = False
-        self._recalc_auto_max_buy()
-        self._save_config()
-
-    def _ocr_capacity_now(self) -> None:
-        if self.engine.is_running or self._snip_active:
-            return
-        cfg = self._collect_config()
-        cx, cy, cw, ch = cfg.get_capacity_ocr_rect()
-        if cw < 20 or ch < 10:
-            messagebox.showinfo("提示", "请先使用「✂ 拖框保险库区域」，脚本将自动定位右上角容量数字。")
-            return
-
-        def _worker() -> None:
-            self.ui_queue.put(
-                lambda: self.hud.show(
-                    "🧮 2 秒后自动读取保险库容量（如 320/448）...",
-                    "请切回游戏保险库界面",
-                    bg="#0f172a",
-                    accent="#38bdf8",
-                )
-            )
-            time.sleep(2.0)
-            try:
-                img = capture_screen_region(cx, cy, cw, ch)
-                res = ocr_vault_capacity(img)
-                if res is None:
-                    self.ui_queue.put(
-                        lambda: (
-                            self._append_log(
-                                f"⚠ 未能从区域 ({cx},{cy},{cw}×{ch}) 读取到容量数字，请确认处于保险库页面，或手动填写「已占/上限」。"
-                            ),
-                            self.hud.show("⚠ 未识别到容量数字", "可手动填写「已占 / 上限」", bg="#78350f", accent="#facc15"),
-                        )
-                    )
-                    self.root.after(2800, self._hide_hud_if_idle)
-                    return
-
-                used, total = res
-
-                def _apply() -> None:
-                    self._on_engine_capacity(used, total)
-                    calc = self.var_items.get()
-                    self._append_log(f"🧮 自动读取容量成功：{used}/{total} → 本轮自动买满 {calc} 件！")
-                    self.hud.show(
-                        f"✔ 已读取保险库容量 {used}/{total} → 本轮自动买满 {calc} 件",
-                        "已自动填入并保存（2 秒后隐藏）",
-                        bg="#14532d",
-                        accent="#4ade80",
-                    )
-                    _beep(1180, 90)
-                    self.root.after(2200, self._hide_hud_if_idle)
-
-                self.ui_queue.put(_apply)
-            except Exception as exc:
-                self.ui_queue.put(lambda e=exc: self._append_log(f"❌ 读取容量异常：{e}"))
-
-        threading.Thread(target=_worker, daemon=True).start()
-
-    def _refresh_estimate(self) -> None:
-        try:
-            rounds = max(1, int(self.var_rounds.get()))
-            items = max(1, int(self.var_items.get()))
-            bonus = int(self.var_bonus.get())
-        except Exception:
-            return
-        meta = PRESETS.get(self.var_preset.get(), next(iter(PRESETS.values())))
-        base_xp = int(meta["base_xp_per_item"])
-        cost = int(meta["cost_per_item"])
-        unit = str(meta["cost_unit"])
-        eff_bonus = bonus if meta.get("supports_traxus", False) else 0
-        total_items = rounds * items
-        xp_each = round(base_xp * (1.0 + eff_bonus / 100.0))
-        self.var_estimate.set(f"预计：{total_items * cost:,} {unit} → +{total_items * xp_each:,} 经验")
-
-    def _refresh_template_preview(self) -> None:
-        tpl_path = self.config.resolve_template_path(APP_DIR)
-        box_px = self._s(96)
-        if not tpl_path.exists():
-            self._thumb_photo = None
-            self.lbl_thumb.configure(image="", text="未截取\n目标样本", width=12, height=5)
-            self.var_tpl_status.set("未截取样本")
-            return
-        try:
-            img = RGBImage.load_ppm(tpl_path)
-            sat = badge_max_saturation(img, 0, 0, img.width, img.height)
-            scale = min(box_px / max(1, img.width), box_px / max(1, img.height), 1.0)
-            pw = max(24, int(img.width * scale))
-            ph = max(24, int(img.height * scale))
-            preview_img = img.resize_nearest(pw, ph)
-            preview_ppm = f"P6\n{pw} {ph}\n255\n".encode("ascii") + preview_img.data
-            self._thumb_photo = tk.PhotoImage(data=preview_ppm, format="PPM")
-            self.lbl_thumb.configure(image=self._thumb_photo, text="", width=box_px + 4, height=box_px + 4)
-            rarity_note = "灰装✔" if sat <= 52 else f"彩色({sat})⚠"
-            self.var_tpl_status.set(f"{img.width}×{img.height} | {rarity_note}")
-        except Exception:
-            self._thumb_photo = None
-            self.lbl_thumb.configure(image="", text="加载失败", width=12, height=5)
-            self.var_tpl_status.set("请重新截取")
-
-    def _refresh_calib_summary(self) -> None:
-        try:
-            cfg = self._collect_config()
-        except Exception:
-            return
-
-        meta = cfg.get_preset_meta()
-        eff_batch = cfg.effective_convert_batch_size()
-        traxus_note = "支持 Traxus 武器经验加成" if meta.get("supports_traxus") else "芯片模组不吃 Traxus 武器加成"
-        self.var_scheme_pill.set(
-            f"📌 当前方案：{meta['item_label']}  |  {meta['cost_per_item']} {meta['cost_unit']} → {meta['base_xp_per_item']} 经验  |  "
-            f"占 {cfg.item_slot_size} 格  |  转换器满载 {eff_batch} 件/批  |  {traxus_note}"
+        dlg.protocol("WM_DELETE_WINDOW", _close)
+        bar = tk.Frame(pad, bg=PAPER)
+        bar.pack(fill="x", pady=(self._s(10), 0))
+        tk.Label(
+            bar, text="以后可在主界面右上角「使用教程」或「高级设置」里再次查看",
+            bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(side="left")
+        _flat_button(bar, "开始使用" if first_time else "关闭", _close, primary=True, padx=18, pady=8).pack(
+            side="right"
         )
-
-        for key in POINT_KEYS_ORDER:
-            label, _ = self._point_spec(key)
-            pt: Point = getattr(cfg, key)
-            mark = "✔" if pt.is_valid() else "○"
-            self._point_buttons[key].configure(text=f"{mark} {label}")
-
-        rx, ry, rw, rh = cfg.get_search_rect()
-        if rw >= 40 and rh >= 40:
-            self.var_search_rect_status.set(f"✔ 保险库识图区：({rx}, {ry}) 大小 {rw}×{rh} px  |  样本文件：{cfg.template_path}")
-        else:
-            self.var_search_rect_status.set("○ 保险库识图区未框选（点「✂ 拖框保险库区域」）")
-
-        errors = cfg.validate(base_dir=APP_DIR)
-        if not errors:
-            self.var_calib_badge.set(f"● 【{meta['item_label']}】方案全部就绪！建议先点「🔍 测试识图」或直接按 F8 开跑")
-            self.lbl_calib_badge.configure(foreground="#15803d")
-        else:
-            self.var_calib_badge.set(f"● 【{meta['item_label']}】还有 {len(errors)} 项未完成：{errors[0]}")
-            self.lbl_calib_badge.configure(foreground="#dc2626")
-
-        confirm_short = {
-            "smart_confirm": "绿按钮长按左键+自动补长按C",
-            "hold_lmb": "绿按钮长按左键",
-            "hold_key": f"长按 {cfg.converter_confirm_key.upper()}",
-        }.get(cfg.converter_confirm_mode, cfg.converter_confirm_mode)
-        self.var_action_hint.set(
-            f"购买：Ctrl+左键({cfg.buy_hold_sec:.2f}s) | 满载 {eff_batch} 件/批 | 识图阈值：{int(cfg.vision_threshold * 100)}% | 最终确认：{confirm_short}"
-        )
+        dlg.bind("<Escape>", lambda _e: _close())
+        dlg.update_idletasks()
+        dlg.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
+        try:
+            dlg.grab_set()
+            dlg.lift()
+            dlg.focus_force()
+        except Exception:
+            pass
+        txt.see("1.0")
 
     # ---------------- 微信截图式拖框选区 & 本地图片导入 ----------------
 
-    def _begin_snip(self, banner_text: str, on_done: Callable[[int, int, int, int, RGBImage], None]) -> None:
+    def _begin_snip(
+        self,
+        banner_text: str,
+        on_done: Callable[[int, int, int, int, RGBImage, Tuple[int, int, int, int]], None],
+        keep_wizard: bool = False,
+        square: bool = False,
+    ) -> None:
         if self.engine.is_running or self._snip_active:
             return
-        self._cancel_calibration()
+        if not keep_wizard:
+            self._cancel_calibration()
         self._snip_active = True
+        self._snip_token += 1
+        token = self._snip_token
         self._append_log(f"✂ 2 秒后定格屏幕：{banner_text}（请切到游戏并把鼠标移到空白处避免浮窗遮挡）")
         self.hud.show(
             title=f"✂ 2 秒后定格屏幕：{banner_text}",
@@ -1142,22 +953,29 @@ class MarathonSimpleApp:
 
         def _capture_and_open() -> None:
             time.sleep(2.0)
-            self.ui_queue.put(lambda: self._open_snip_overlay(banner_text, on_done))
+            if token != self._snip_token or not self._snip_active:
+                return
+            self.ui_queue.put(lambda: self._open_snip_overlay(banner_text, on_done, square))
 
         threading.Thread(target=_capture_and_open, daemon=True).start()
 
     def _open_snip_overlay(
-        self, banner_text: str, on_done: Callable[[int, int, int, int, RGBImage], None]
+        self,
+        banner_text: str,
+        on_done: Callable[[int, int, int, int, RGBImage, Tuple[int, int, int, int]], None],
+        square: bool = False,
     ) -> None:
         self.hud.hide()
         self.root.update_idletasks()
         time.sleep(0.08)
         sw, sh = get_screen_size()
         try:
+            client = get_game_client(self.var_window_kw.get().strip() or "Marathon")
             full_img = capture_screen_region(0, 0, sw, sh)
         except Exception as exc:
             self._snip_active = False
             messagebox.showerror("截屏失败", str(exc))
+            self._reshow_wizard_if_active()
             return
 
         if full_img.is_mostly_black():
@@ -1165,51 +983,30 @@ class MarathonSimpleApp:
             self._append_log("❌ 截屏画面为全黑！请将游戏显示模式改为「无边框窗口」后重试。")
             messagebox.showwarning(
                 "截屏画面全黑",
-                "检测到截屏画面全黑！\n请将游戏画面改为「无边框窗口 (Borderless Windowed)」，或用「📂 导入截图文件」。",
+                "检测到截屏画面全黑！\n请将游戏画面改为「无边框窗口 (Borderless Windowed)」，或用「导入样本」。",
             )
+            self._reshow_wizard_if_active()
             return
 
         def _handle_selected(rx: int, ry: int, rw: int, rh: int, cropped: RGBImage) -> None:
+            if not self._snip_active:
+                return
             self._snip_active = False
-            on_done(rx, ry, rw, rh, cropped)
+            try:
+                Point.record(rx, ry, client)
+                Point.record(rx + rw - 1, ry + rh - 1, client)
+            except ValueError:
+                messagebox.showwarning("框选超出窗口", "请在游戏客户区内框选")
+                return
+            on_done(rx - client[0], ry - client[1], rw, rh, cropped, client)
 
         def _handle_cancel() -> None:
             self._snip_active = False
             self._append_log("⏹ 已取消拖框选区")
+            if 0 <= getattr(self, "_wizard_idx", -1) < len(getattr(self, "_wizard_steps", [])):
+                self._show_wizard_hud()
 
-        ScreenSnipOverlay(self.root, full_img, banner_text, _handle_selected, _handle_cancel)
-
-    def _snip_target_template(self) -> None:
-        item_label = self.config.get_preset_meta()["item_label"]
-
-        def _done(rx: int, ry: int, rw: int, rh: int, cropped: RGBImage) -> None:
-            tpl_path = self.config.resolve_template_path(APP_DIR)
-            cropped.save_ppm(tpl_path)
-            sat = badge_max_saturation(cropped, 0, 0, rw, rh)
-            self._save_config()
-            self._refresh_template_preview()
-            self._refresh_calib_summary()
-            _beep(1180, 90)
-            if sat > 52:
-                self._append_log(f"📷 已截取【{item_label}】样本 ({rw}×{rh})，角标饱和度={sat}（若刷彩色物品请取消灰装安全锁）")
-            else:
-                self._append_log(f"📷 成功截取【{item_label}】灰装样本 ({rw}×{rh}，角标饱和度 {sat} ✔)")
-
-        self._begin_snip(f"请拖框框住【{item_label}】卡片", _done)
-
-    def _snip_vault_search_area(self) -> None:
-        def _done(rx: int, ry: int, rw: int, rh: int, _cropped: RGBImage) -> None:
-            if rw < 60 or rh < 60:
-                self._append_log("⚠ 框选区域太小，请覆盖整个保险库物品列表区！")
-                return
-            self.config.vault_search_top_left = Point(rx, ry)
-            self.config.vault_search_bottom_right = Point(rx + rw, ry + rh)
-            self._save_config()
-            self._refresh_calib_summary()
-            _beep(1180, 90)
-            self._append_log(f"✔ 已框选保险库识图区：({rx}, {ry}) 大小 {rw}×{rh}")
-
-        self._begin_snip("请拖框框住整个【保险库物品列表区域】", _done)
+        ScreenSnipOverlay(self.root, full_img, banner_text, _handle_selected, _handle_cancel, square=square)
 
     def _import_template_file(self) -> None:
         item_label = self.config.get_preset_meta()["item_label"]
@@ -1227,100 +1024,245 @@ class MarathonSimpleApp:
             tpl_path = self.config.resolve_template_path(APP_DIR)
             img.save_ppm(tpl_path)
             self._save_config()
-            self._refresh_template_preview()
             self._refresh_calib_summary()
             self._append_log(f"📂 已导入【{item_label}】样本：{Path(file_path).name} ({img.width}×{img.height})")
             _beep(1150, 80)
         except Exception as exc:
             messagebox.showerror("导入失败", f"无法解析图片：\n{exc}")
 
-    # ---------------- 单点录点与补录 ----------------
+    # ---------------- 一键录入向导（点位 + 拖框区域整合为同一流程） ----------------
 
-    def _start_single_point_by_key(self, key: str) -> None:
-        if self.engine.is_running:
-            messagebox.showwarning("提示", "脚本正在运行中，请先按 F9 停止。")
-            return
-        label, prompt = self._point_spec(key)
-        self._wizard_steps = [(key, label, prompt)]
-        self._wizard_idx = 0
-        self._show_wizard_hud()
-        self._append_log(f"📍 单独录制【{label}】：切回游戏把鼠标放准后按一次 F6。")
-        _beep(880, 75)
+    def _build_wizard_steps(self, cfg: MacroConfig) -> List[Tuple[str, str, str, str]]:
+        """生成统一录入步骤：[(kind, key, label, prompt), ...]。
 
-    def _start_missing_points_wizard(self) -> None:
-        if self.engine.is_running:
-            messagebox.showwarning("提示", "脚本正在运行中，请先按 F9 停止。")
+        kind = "point"（F6 录鼠标位置）或 "vault_area" / "sample" / "credit_area"（F5 拖框）。
+        顺序：军械库购买四点 → 保险库识图区 → 目标样本 → 余额识别区 → 分类/转化器点位。
+        """
+        meta = cfg.get_preset_meta()
+        calib = get_calibration_steps(cfg)
+        guide_keys = set(GUIDE_KEYS)
+        buy_steps = [("point", k, lab, pr) for k, lab, pr in calib if k in guide_keys]
+        rest_steps = [("point", k, lab, pr) for k, lab, pr in calib if k not in guide_keys]
+        region_steps: List[Tuple[str, str, str, str]] = []
+        need_vision = cfg.mode != "buy_only" and cfg.vault_scan_mode == "vision"
+        if need_vision:
+            region_steps.append((
+                "vault_area", "vault_search", "保险库识图区",
+                "仓库界面：从左上角「全部」字样开始拖框，下边框到 16 把小手枪占用的底边（64 格底边，不要多），"
+                "右边框从滚动条中部穿过（不超出、不遗漏滚动条）",
+            ))
+            region_steps.append((
+                "sample", "template", f"目标样本 · {meta['item_label']}",
+                "从仓库里选一把小手枪，按 F5 拖框框住整张卡片（1:1 正方形，含左上角品质角标），用于后续识别",
+            ))
+        if cfg.mode == "full":
+            region_steps.append((
+                "credit_area", "credit_ocr", "余额识别区",
+                "按 F5 拖框框住左上角信用点数字（如 126,527，四周留一点边距）",
+            ))
+        return buy_steps + region_steps + rest_steps
+
+    def _start_guide(self) -> None:
+        """一键录入：所有需要录入的点位与拖框区域串成一套流程。"""
+        if not self.config.disclaimer_accepted or self.engine.is_running or self._snip_active:
             return
+        self._cancel_calibration()
         cfg = self._collect_config()
-        missing: List[Tuple[str, str, str]] = []
-        for key in POINT_KEYS_ORDER:
-            if cfg.mode == "convert_only" and key in ("armory_tab_point", "armory_item_point"):
-                continue
-            if cfg.mode == "buy_only" and key in (
-                "vault_tab_point",
-                "vault_category_point",
-                "converter_icon_point",
-                "converter_confirm_point",
-            ):
-                continue
-            pt: Point = getattr(cfg, key)
-            if not pt.is_valid():
-                label, prompt = self._point_spec(key)
-                missing.append((key, label, prompt))
-        if not missing:
-            messagebox.showinfo("提示", "当前方案的 6 个按钮点位已全部录完！如需修改某一个，直接点对应按钮重录即可。")
+        steps = self._build_wizard_steps(cfg)
+        if not steps:
+            messagebox.showinfo("无需录入", "当前模式不需要录入任何位置。")
             return
-        self._wizard_steps = missing
+        self._wizard_steps = steps
         self._wizard_idx = 0
+        self._wizard_client_size = None
         self._show_wizard_hud()
-        self._append_log(f"🎯 开始补录未完成的 {len(missing)} 个按钮，切回游戏按 F6 即可。")
+        self._append_log(
+            f"🧭 开始一键录入（共 {len(steps)} 步）：按浮层提示，点位按 F6，拖框按 F5，F9 取消。"
+        )
         _beep(880, 75)
 
     def _show_wizard_hud(self) -> None:
         if 0 <= self._wizard_idx < len(self._wizard_steps):
-            _, label, prompt = self._wizard_steps[self._wizard_idx]
+            kind, _key, label, prompt = self._wizard_steps[self._wizard_idx]
             total = len(self._wizard_steps)
-            self.hud.show(
-                title=f"录点 {self._wizard_idx + 1}/{total}：{prompt}",
-                subtitle="切回游戏把鼠标放准后轻按一次 F6  |  按 F9 取消",
-                bg="#0f172a",
-                accent="#38bdf8",
+            action = "录点" if kind == "point" else "拖框"
+            step = f"录入 {self._wizard_idx + 1}/{total} · {action}：{prompt}"
+            self.var_action_hint.set(step)
+            self.var_run_status.set(f"等待录入 ({self._wizard_idx + 1}/{total})：【{label}】")
+            self._append_log(step)
+            subtitle = (
+                "F6 记录当前鼠标位置   ·   F7 从头开始   ·   F9 取消   |   录点不会购买"
+                if kind == "point"
+                else "按 F5 定格屏幕并拖框（右键/Esc 取消）   ·   F7 从头开始   ·   F9 取消"
             )
-            self.var_run_status.set(f"等待录点 ({self._wizard_idx + 1}/{total})：【{label}】...")
+            self.hud.show(
+                title=step,
+                subtitle=subtitle,
+                bg="#0f172a",
+                accent="#38bdf8" if kind == "point" else "#22c55e",
+            )
 
     def _cancel_calibration(self) -> None:
         if self._wizard_idx >= 0:
             self._wizard_steps = []
             self._wizard_idx = -1
+            self._wizard_client_size = None
             self.hud.hide()
             self.var_run_status.set("待机中")
+            self._refresh_calib_summary()
+
+    def _advance_wizard(self) -> None:
+        self._wizard_idx += 1
+        self._refresh_calib_summary()
+        if self._wizard_idx >= len(self._wizard_steps):
+            self._wizard_steps = []
+            self._wizard_idx = -1
+            self._wizard_client_size = None
+            title = "全部位置录入完成"
+            self.var_run_status.set(title)
+            self._append_log("✔ 全部位置录入完成，可点「测试识图」验收或直接开始")
+            self.hud.show(title, "点位、识图区、样本与余额区均已保存", bg="#14532d", accent="#4ade80")
+            _beep(1200, 90)
+            self.root.after(3000, self._hide_hud_if_idle)
+            return
+        _beep(780 + 110 * min(self._wizard_idx, 5), 95)
+        self._show_wizard_hud()
+
+    def _wizard_retry_current(self, message: str) -> None:
+        self._append_log(f"⚠ {message}")
+        self.hud.show("⚠ " + message, "当前步骤未保存，请重新操作 · F9 取消", bg="#78350f", accent="#facc15")
+        _beep(340, 90)
+        self.root.after(1800, self._reshow_wizard_if_active)
+
+    def _reshow_wizard_if_active(self) -> None:
+        if 0 <= self._wizard_idx < len(self._wizard_steps) and not self._snip_active:
+            self._show_wizard_hud()
+
+    def _on_hotkey_f5(self) -> None:
+        if self.engine.is_running or self._snip_active:
+            return
+        if not (0 <= self._wizard_idx < len(self._wizard_steps)):
+            self._append_log("请先按 F7 或点「一键录入全部位置」开始向导，再按 F5 拖框")
+            return
+        kind, _key, _label, prompt = self._wizard_steps[self._wizard_idx]
+        if kind == "point":
+            self._append_log("当前步骤是鼠标录点，请按 F6")
+            self.hud.show("当前步骤请按 F6 录点", prompt[:64], bg="#78350f", accent="#facc15")
+            _beep(340, 90)
+            self.root.after(1800, self._reshow_wizard_if_active)
+            return
+        self._wizard_start_region_snip(kind)
+
+    def _wizard_start_region_snip(self, kind: str) -> None:
+        item_label = self.config.get_preset_meta()["item_label"]
+
+        if kind == "vault_area":
+            def _done(rx: int, ry: int, rw: int, rh: int, _cropped: RGBImage, client: Tuple[int, int, int, int]) -> None:
+                if rw < 60 or rh < 60:
+                    self._wizard_retry_current("框选区域太小，请覆盖整个保险库物品列表区")
+                    return
+                cfg = self._collect_config()
+                cfg.vault_search_top_left = Point(rx, ry, True, *client[2:])
+                cfg.vault_search_bottom_right = Point(rx + rw - 1, ry + rh - 1, True, *client[2:])
+                cfg.save(CONFIG_PATH)
+                self.config = cfg
+                self._append_log(f"✔ 已框选保险库识图区：({rx}, {ry}) 大小 {rw}×{rh}")
+                _beep(1180, 90)
+                self._advance_wizard()
+
+            self._begin_snip(
+                "仓库界面：从左上「全部」拖到 16 把小手枪底边(64格底边，不要多)，右边框穿过滚动条中部",
+                _done, keep_wizard=True,
+            )
+            return
+
+        if kind == "sample":
+            def _done(rx: int, ry: int, rw: int, rh: int, cropped: RGBImage, client: Tuple[int, int, int, int]) -> None:
+                if rw < 20 or rh < 20:
+                    self._wizard_retry_current("样本框选太小，请框住整张目标卡片")
+                    return
+                tpl_path = self.config.resolve_template_path(APP_DIR)
+                cropped.save_ppm(tpl_path)
+                sat = badge_max_saturation(cropped, 0, 0, rw, rh)
+                self._save_config()
+                self._refresh_calib_summary()
+                if sat > 52:
+                    self._append_log(
+                        f"📷 已截取【{item_label}】样本 ({rw}×{rh})，角标饱和度={sat}（若刷彩色物品请取消灰装安全锁）"
+                    )
+                else:
+                    self._append_log(f"📷 已截取【{item_label}】灰装样本 ({rw}×{rh}，角标饱和度 {sat} ✔)")
+                _beep(1180, 90)
+                self._advance_wizard()
+
+            self._begin_snip(
+                f"从仓库里选一把小手枪，拖框框住整张卡片（1:1 正方形，含左上角品质角标）",
+                _done, keep_wizard=True, square=True,
+            )
+            return
+
+        if kind == "credit_area":
+            def _done(rx: int, ry: int, rw: int, rh: int, _cropped: RGBImage, client: Tuple[int, int, int, int]) -> None:
+                if rw < 12 or rh < 8:
+                    self._wizard_retry_current("余额框选区域太小，请框住左上角信用点数字")
+                    return
+                cfg = self._collect_config()
+                cfg.credit_ocr_top_left = Point(rx, ry, True, *client[2:])
+                cfg.credit_ocr_bottom_right = Point(rx + rw - 1, ry + rh - 1, True, *client[2:])
+                cfg.save(CONFIG_PATH)
+                self.config = cfg
+                self._append_log(f"✔ 已框选余额识别区：({rx}, {ry}) 大小 {rw}×{rh}")
+                _beep(1180, 90)
+                # 后台试读一次余额（用桌面绝对坐标）
+                dx, dy = client[0] + rx, client[1] + ry
+
+                def _probe() -> None:
+                    try:
+                        value = ocr_credit_balance(capture_screen_region(dx, dy, rw, rh))
+                    except Exception:
+                        value = None
+                    if value is not None:
+                        self.ui_queue.put(lambda v=value: self._append_log(f"   试读余额：{v:,}"))
+                    else:
+                        self.ui_queue.put(lambda: self._append_log("   ⚠ 试读余额失败，请确认框住了左上角纯数字区域"))
+
+                threading.Thread(target=_probe, daemon=True).start()
+                self._advance_wizard()
+
+            self._begin_snip(
+                "框选左上角信用点余额数字区域（如 126,527，四周留一点边距）", _done, keep_wizard=True
+            )
 
     def _on_hotkey_f6(self) -> None:
         if not (0 <= self._wizard_idx < len(self._wizard_steps)):
             return
-        x, y = get_cursor_pos()
-        key, label, _ = self._wizard_steps[self._wizard_idx]
-        setattr(self.config, key, Point(x, y, enabled=True))
-        self._append_log(f"📍 已记录【{label}】= ({x}, {y})")
-        self._wizard_idx += 1
-        self._save_config()
-        self._refresh_calib_summary()
-
-        if self._wizard_idx >= len(self._wizard_steps):
-            self._wizard_steps = []
-            self._wizard_idx = -1
-            self.var_run_status.set(f"✔ 已保存【{label}】")
-            self.hud.show(
-                title=f"✔ 【{label}】录制完成 ({x}, {y})",
-                subtitle="坐标已自动保存（2 秒后隐藏）",
-                bg="#14532d",
-                accent="#4ade80",
-            )
-            _beep(1200, 90)
-            self.root.after(2000, self._hide_hud_if_idle)
-        else:
-            _beep(1040, 70)
-            self._show_wizard_hud()
+        kind, key, label, prompt = self._wizard_steps[self._wizard_idx]
+        if kind != "point":
+            self._append_log("当前步骤需要按 F5 拖框选择")
+            self.hud.show("当前步骤请按 F5 拖框", prompt[:64], bg="#78350f", accent="#facc15")
+            _beep(340, 90)
+            self.root.after(1800, self._reshow_wizard_if_active)
+            return
+        try:
+            client = get_game_client(self.var_window_kw.get().strip() or "Marathon")
+            pt = Point.record(*get_cursor_pos(), client)
+            if self._wizard_client_size is not None and tuple(client[2:]) != self._wizard_client_size:
+                raise ValueError("窗口尺寸已改变，按 F9 取消后重新录入")
+            cfg = self._collect_config()
+            setattr(cfg, key, pt)
+            if key == "buy_confirm_point":
+                cfg.buy_action_mode = "menu_then_buy"
+            cfg.save(CONFIG_PATH)
+            self.config = cfg
+            self._wizard_client_size = tuple(client[2:])
+            self._refresh_calib_summary()
+        except (OSError, ValueError, tk.TclError) as exc:
+            self._append_log(f"录点未成功：{exc}")
+            self.hud.show(str(exc), f"当前步骤：{label} · F6 重试 · F9 取消", bg="#78350f", accent="#facc15")
+            _beep(340, 90)
+            return
+        self._append_log(f"【{label}】窗口内 ({pt.x}, {pt.y}) · {client[2]}×{client[3]}")
+        self._advance_wizard()
 
     def _hide_hud_if_idle(self) -> None:
         if not self.engine.is_running and self._wizard_idx < 0:
@@ -1337,12 +1279,12 @@ class MarathonSimpleApp:
         tpl_path = cfg.resolve_template_path(APP_DIR)
 
         if not tpl_path.exists():
-            if messagebox.askyesno(f"未截取【{meta['item_label']}】样本", "现在用「✂ 拖框截目标样本」吗？"):
-                self._snip_target_template()
+            if messagebox.askyesno(f"未截取【{meta['item_label']}】样本", "现在打开「一键录入全部位置」向导吗？"):
+                self._start_guide()
             return
         if rw < 40 or rh < 40:
-            if messagebox.askyesno("未框选保险库区域", "现在用「✂ 拖框保险库区域」吗？"):
-                self._snip_vault_search_area()
+            if messagebox.askyesno("未框选保险库区域", "现在打开「一键录入全部位置」向导吗？"):
+                self._start_guide()
             return
 
         def _worker() -> None:
@@ -1356,8 +1298,9 @@ class MarathonSimpleApp:
                     )
                 )
                 time.sleep(2.0)
-                park_x = cfg.vault_tab_point.x if cfg.vault_tab_point.is_valid() else max(30, rx - 40)
-                park_y = cfg.vault_tab_point.y if cfg.vault_tab_point.is_valid() else max(30, ry)
+                runtime = cfg.for_window(get_game_client(cfg.window_title_keyword)) if cfg.uses_client_points() else cfg
+                rx, ry, rw, rh = runtime.get_search_rect()
+                park_x, park_y = runtime.vision_park_point()
                 self.driver.move_mouse(park_x, park_y, duration=0.06)
                 time.sleep(0.22)
 
@@ -1365,7 +1308,7 @@ class MarathonSimpleApp:
                 if rw < tpl.width or rh < tpl.height:
                     self.ui_queue.put(
                         lambda: self._append_log(
-                            f"❌ 识图区 ({rw}×{rh}) 比样本 ({tpl.width}×{tpl.height}) 小，请重新拖框保险库区域。"
+                            f"❌ 识图区 ({rw}×{rh}) 比样本 ({tpl.width}×{tpl.height}) 小，请重新框选保险库 (F5)。"
                         )
                     )
                     self.root.after(100, self._hide_hud_if_idle)
@@ -1447,36 +1390,464 @@ class MarathonSimpleApp:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    # ---------------- 启动 / 停止 ----------------
-
-    def _start_engine(self, dry_run: bool) -> None:
-        self._cancel_calibration()
-        cfg = self._collect_config(dry_run=dry_run)
-        if dry_run:
-            cfg.rounds = 1
-        else:
-            cfg.save(CONFIG_PATH)
-
-        ok, msg = self.engine.start(cfg, countdown_sec=2.0)
-        if not ok:
-            _beep(340, 140)
-            messagebox.showwarning("尚未完成准备", msg)
-            return
-
-        _beep(960, 85)
-        self.btn_start.configure(text="⏸ 暂停 / 继续 (F8)")
+    # ---------------- 开始流程：自动读容量 → 询问信用点 → 启动 ----------------
 
     def _on_hotkey_f8(self) -> None:
-        if self._wizard_idx >= 0 or self._snip_active:
+        if self._wizard_idx >= 0 or self._snip_active or not self.config.disclaimer_accepted:
+            return
+        if getattr(self, "_credits_dialog_open", False) or getattr(self, "_capacity_reading", False):
             return
         if self.engine.is_running:
             paused = self.engine.toggle_pause()
             _beep(520 if paused else 920, 80)
             return
-        self._start_engine(dry_run=False)
+        self._request_start()
+
+    def _request_start(self) -> None:
+        if self.engine.is_running or self._snip_active or self._capacity_reading or self._credits_dialog_open:
+            return
+        self._cancel_calibration()
+        cfg = self._collect_config()
+        errors = cfg.validate(base_dir=APP_DIR)
+        if errors:
+            _beep(340, 140)
+            messagebox.showwarning("尚未完成准备", "配置不完整：\n- " + "\n- ".join(errors))
+            return
+        if cfg.mode == "convert_only":
+            self._start_convert_only(cfg)
+            return
+        cx, cy, cw, ch = cfg.get_capacity_ocr_rect()
+        can_cap = cw >= 20 and ch >= 10
+        if not can_cap and cfg.mode in ("full", "queue_test"):
+            messagebox.showinfo(
+                "先框选保险库",
+                "请先点「框选保险库 F5」框出保险库区域。\n之后每次开始都会自动读取右上角容量数字。",
+            )
+            return
+        self._read_start_data(cfg, can_cap=can_cap)
+
+    def _start_convert_only(self, cfg: MacroConfig) -> None:
+        """仅转化库存：不读取仓库容量、不读取余额、不弹窗，直接开始。"""
+        cfg.rounds = 1
+        cfg.round_targets = [max(1, cfg.effective_items_per_round())]
+        cfg.credits_to_spend = 0
+        ok, msg = self.engine.start(cfg, countdown_sec=2.0)
+        if not ok:
+            _beep(340, 140)
+            messagebox.showwarning("尚未完成准备", msg)
+            return
+        _beep(960, 85)
+        self.btn_start.configure(text="⏸ 暂停 / 继续 (F8)")
+        self._append_log("▶ 仅转化库存：不读取容量与余额，直接开始（1 轮）")
+
+    def _read_start_data(self, cfg: MacroConfig, can_cap: bool) -> None:
+        self._capacity_reading = True
+        self._capacity_cancel.clear()
+        need_balance = cfg.mode == "full"
+        tip = "仓库容量与左上角余额" if need_balance else "仓库容量"
+        self.var_run_status.set(f"正在读取{tip}...")
+        self._append_log(f"🧮 开始前自动读取{tip}（请停留在保险库页面）...")
+        self.hud.show(
+            f"🧮 2 秒后自动读取{tip}...",
+            "请切回游戏保险库页面，读取完成后确认轮数",
+            bg="#0f172a",
+            accent="#38bdf8",
+        )
+        _beep(880, 70)
+        kw = cfg.window_title_keyword
+
+        def _worker() -> None:
+            cap_res: Optional[Tuple[int, int]] = None
+            bal_res: Optional[int] = None
+            client = None
+            if can_cap or need_balance:
+                time.sleep(2.0)
+            for attempt in range(2):
+                if client is None:
+                    try:
+                        client = get_game_client(kw)
+                    except ValueError:
+                        try:
+                            client = find_game_client(kw)
+                        except ValueError:
+                            client = None
+                runtime: Optional[MacroConfig] = None
+                if client is not None or not cfg.uses_client_points():
+                    try:
+                        runtime = cfg.for_window(client) if (client is not None and cfg.uses_client_points()) else cfg
+                    except Exception:
+                        runtime = None
+                if runtime is not None:
+                    if can_cap and cap_res is None:
+                        try:
+                            area = runtime.get_capacity_ocr_rect()
+                            if area[2] >= 20 and area[3] >= 10:
+                                cap_res = ocr_vault_capacity(capture_screen_region(*area))
+                        except Exception:
+                            cap_res = None
+                    if need_balance and bal_res is None:
+                        try:
+                            bx, by, bw, bh = runtime.get_credit_ocr_rect()
+                            if (bw < 12 or bh < 8) and client is not None:
+                                bx = client[0] + round(client[2] * 0.21)
+                                by = client[1] + round(client[3] * 0.005)
+                                bw = max(32, round(client[2] * 0.16))
+                                bh = max(16, round(client[3] * 0.055))
+                            if bw >= 12 and bh >= 8:
+                                bal_res = ocr_credit_balance(capture_screen_region(bx, by, bw, bh))
+                        except Exception:
+                            bal_res = None
+                if (not can_cap or cap_res is not None) and (not need_balance or bal_res is not None):
+                    break
+                if attempt == 0:
+                    time.sleep(0.35)
+            self.ui_queue.put(lambda c=cap_res, b=bal_res: self._on_start_data(c, b))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_start_data(self, cap_res: Optional[Tuple[int, int]], bal_res: Optional[int]) -> None:
+        if self._capacity_cancel.is_set():
+            self._capacity_cancel.clear()
+            self._capacity_reading = False
+            self.hud.hide()
+            self.var_run_status.set("待机 · 已取消")
+            return
+        self._capacity_reading = False
+        self.hud.hide()
+        if cap_res is not None:
+            used, total = cap_res
+            self._on_engine_capacity(used, total)
+            self._append_log(f"✔ 已读取仓库容量：{used}/{total}（空 {max(0, total - used)} 格）")
+        else:
+            self._append_log("⚠ 未能读取仓库容量，沿用上次记录；请确认游戏停留在保险库页面")
+        if bal_res is not None:
+            self.config.last_credit_balance = max(0, int(bal_res))
+            try:
+                self.config.save(CONFIG_PATH)
+            except Exception:
+                pass
+            self._append_log(f"✔ 已读取余额：{self.config.last_credit_balance:,} 信用点")
+            self._refresh_capacity_text()
+        else:
+            self._append_log("⚠ 未能识别余额；可在弹窗中手动确认余额，或点「框选余额」重新框选")
+        cfg = self._collect_config()
+        if cfg.mode == "full":
+            max_items = cfg.compute_max_buy_count()
+            if max_items <= 0:
+                self.var_run_status.set("待机 · 保险库已满")
+                messagebox.showwarning(
+                    "保险库已满",
+                    f"当前保险库 {cfg.vault_used_slots}/{cfg.vault_total_slots}，没有空位可购买。\n请先转化或清理保险库。",
+                )
+                return
+            balance = max(0, int(cfg.last_credit_balance))
+            chosen = self._ask_rounds_dialog(cfg, max_items, balance, bal_res is not None)
+            if chosen is None:
+                self.var_run_status.set("待机 · 已取消")
+                return
+            rounds, balance_used = chosen
+            self._start_with_rounds(rounds, balance_used, max_items)
+        else:
+            self._start_plain(cfg)
+
+    def _ask_rounds_dialog(
+        self, cfg: MacroConfig, max_items: int, balance: int, ocr_ok: bool
+    ) -> Optional[Tuple[int, int]]:
+        unit = cfg.cost_unit or "信用点"
+        meta = cfg.get_preset_meta()
+        reserve = max(0, int(cfg.credit_reserve))
+        xp_each = cfg.estimated_xp_per_item()
+        dlg = tk.Toplevel(self.root)
+        self._credits_dialog = dlg
+        dlg.title("确认运行轮数")
+        dlg.configure(bg=CARD)
+        dlg.resizable(False, False)
+        try:
+            dlg.attributes("-topmost", True)
+        except Exception:
+            pass
+        self._credits_dialog_open = True
+
+        pad = tk.Frame(dlg, bg=CARD, padx=self._s(22), pady=self._s(18))
+        pad.pack(fill="both", expand=True)
+        tk.Label(pad, text="确认运行轮数", bg=CARD, fg=INK, font=("Microsoft YaHei UI", 14, "bold")).pack(anchor="w")
+        tk.Label(
+            pad,
+            text=(
+                f"仓库 {cfg.vault_used_slots}/{cfg.vault_total_slots} · "
+                f"空 {max(0, cfg.vault_total_slots - cfg.vault_used_slots)} 格 · 每轮最多 {max_items} 件 · "
+                f"每件 {cfg.cost_per_item} {unit} → {xp_each} 经验"
+            ),
+            bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w", pady=(self._s(6), self._s(2)))
+
+        bal_row = tk.Frame(pad, bg=CARD)
+        bal_row.pack(fill="x", pady=(self._s(10), self._s(4)))
+        tk.Label(bal_row, text="余额", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(side="left")
+        var_balance = tk.StringVar(value=str(max(0, balance)))
+        if ocr_ok:
+            tk.Label(
+                bal_row, text=f"{balance:,} {unit}", bg=CARD, fg=INK,
+                font=("Microsoft YaHei UI", 13, "bold"),
+            ).pack(side="left", padx=(self._s(8), self._s(8)))
+        else:
+            bal_entry = tk.Entry(
+                bal_row, textvariable=var_balance, width=11, font=("Microsoft YaHei UI", 13, "bold"),
+                fg=INK, bg="#f8fafc", relief="solid", bd=1, justify="center",
+            )
+            bal_entry.pack(side="left", padx=(self._s(8), self._s(6)), ipady=self._s(3))
+            tk.Label(bal_row, text=unit, bg=CARD, fg=INK, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+            tk.Label(
+                bal_row, text="（未识别到，请手动确认）", bg=CARD, fg="#b45309", font=("Microsoft YaHei UI", 8)
+            ).pack(side="left", padx=(self._s(6), 0))
+        tk.Label(
+            pad,
+            text=f"自动保留 {reserve:,} {unit} 后计算轮数；点 − / + 可修改轮数（+ 会动用预留，最多花光余额）",
+            bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8),
+        ).pack(anchor="w")
+
+        ctrl = tk.Frame(pad, bg=CARD)
+        ctrl.pack(fill="x", pady=(self._s(14), self._s(6)))
+        var_rounds = tk.StringVar(value="1")
+        btn_minus = _flat_button(ctrl, "−", lambda: _step(-1), font=("Microsoft YaHei UI", 14, "bold"), padx=16, pady=4)
+        btn_minus.pack(side="left")
+        rounds_entry = tk.Entry(
+            ctrl, textvariable=var_rounds, width=5, font=("Microsoft YaHei UI", 16, "bold"),
+            fg=INK, bg="#f8fafc", relief="solid", bd=1, justify="center",
+        )
+        rounds_entry.pack(side="left", padx=self._s(10), ipady=self._s(4))
+        btn_plus = _flat_button(ctrl, "+", lambda: _step(1), font=("Microsoft YaHei UI", 14, "bold"), padx=16, pady=4)
+        btn_plus.pack(side="left")
+        tk.Label(ctrl, text="轮", bg=CARD, fg=INK, font=("Microsoft YaHei UI", 11, "bold")).pack(
+            side="left", padx=(self._s(8), 0)
+        )
+        var_hint = tk.StringVar(value="")
+        tk.Label(ctrl, textvariable=var_hint, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
+            side="left", padx=(self._s(14), 0)
+        )
+
+        var_preview = tk.StringVar(value="")
+        tk.Label(
+            pad, textvariable=var_preview, bg="#eff6ff", fg="#1e3a8a", anchor="w", justify="left",
+            wraplength=self._s(480), font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=6,
+        ).pack(fill="x", pady=(self._s(6), self._s(12)))
+
+        state = {"default": 1, "max": 1, "rounds": 1, "balance": max(0, int(balance)), "syncing": False}
+
+        def _read_balance() -> Optional[int]:
+            if ocr_ok:
+                return state["balance"]
+            raw = var_balance.get().strip().replace(",", "").replace("，", "").replace(" ", "")
+            if raw == "":
+                return None
+            try:
+                value = int(raw)
+            except ValueError:
+                return None
+            return value if value >= 0 else None
+
+        def _recompute_bounds(reset_rounds: bool) -> None:
+            bal = _read_balance()
+            if bal is None:
+                state["default"] = state["max"] = 1
+                var_hint.set("请输入余额整数")
+                if reset_rounds:
+                    state["syncing"] = True
+                    var_rounds.set("1")
+                    state["syncing"] = False
+                return
+            state["balance"] = bal
+            default_r, max_r = cfg.credit_round_bounds(bal, max_items)
+            state["default"], state["max"] = default_r, max_r
+            if reset_rounds:
+                state["rounds"] = default_r
+                state["syncing"] = True
+                var_rounds.set(str(default_r))
+                state["syncing"] = False
+            var_hint.set(f"默认 {default_r} 轮（剩约 {reserve:,}） · 最多 {max_r} 轮")
+
+        def _update_preview(*_args: object) -> None:
+            if state["syncing"]:
+                return
+            bal = _read_balance()
+            if bal is None:
+                var_preview.set("请输入余额整数")
+                btn_ok.configure(state="disabled")
+                return
+            try:
+                rounds = int(var_rounds.get().strip())
+            except ValueError:
+                var_preview.set("请输入整数轮数")
+                btn_ok.configure(state="disabled")
+                return
+            rounds = max(1, min(rounds, state["max"]))
+            state["rounds"] = rounds
+            state["balance"] = bal
+            if var_rounds.get().strip() != str(rounds):
+                state["syncing"] = True
+                var_rounds.set(str(rounds))
+                state["syncing"] = False
+            btn_minus.configure(state="disabled" if rounds <= 1 else "normal")
+            btn_plus.configure(state="disabled" if rounds >= state["max"] else "normal")
+            spent, targets, total, remain = cfg.plan_rounds(rounds, bal, max_items)
+            if not targets:
+                var_preview.set(
+                    f"保留 {reserve:,} {unit} 后余额不足一件（每件 {cfg.cost_per_item} {unit}）。\n"
+                    "可点 + 动用预留，或检查余额。"
+                )
+                btn_ok.configure(state="disabled")
+                return
+            btn_ok.configure(state="normal")
+            replay = "\n首轮录制，后续极速回放" if len(targets) > 1 else ""
+            var_preview.set(
+                f"→ {total} 件 · {len(targets)} 轮 · 实花 {spent:,} {unit} · 剩余约 {remain:,} {unit}\n"
+                f"预计 +{total * xp_each:,} 经验{replay}"
+            )
+
+        def _step(delta: int) -> None:
+            try:
+                cur = int(var_rounds.get().strip())
+            except ValueError:
+                cur = state["default"]
+            new_val = max(1, min(cur + delta, state["max"]))
+            var_rounds.set(str(new_val))
+
+        def _on_balance_change(*_args: object) -> None:
+            if state["syncing"]:
+                return
+            _recompute_bounds(reset_rounds=True)
+            _update_preview()
+
+        var_rounds.trace_add("write", _update_preview)
+        if not ocr_ok:
+            var_balance.trace_add("write", _on_balance_change)
+        _recompute_bounds(reset_rounds=True)
+
+        result = {"value": None}
+
+        def _confirm(*_args: object) -> None:
+            bal = _read_balance()
+            if bal is None:
+                messagebox.showwarning("格式错误", "请输入整数余额。", parent=dlg)
+                return
+            try:
+                rounds = int(var_rounds.get().strip())
+            except ValueError:
+                messagebox.showwarning("格式错误", "请输入整数轮数。", parent=dlg)
+                return
+            rounds = max(1, min(rounds, state["max"]))
+            _spent, targets, _total, _remain = cfg.plan_rounds(rounds, bal, max_items)
+            if not targets:
+                messagebox.showwarning(
+                    "无法开始", f"保留 {reserve:,} {unit} 后余额不足一件，请点 + 或检查余额。", parent=dlg
+                )
+                return
+            result["value"] = (rounds, bal)
+            dlg.destroy()
+
+        bar = tk.Frame(pad, bg=CARD)
+        bar.pack(fill="x")
+        btn_ok = _flat_button(bar, "开始运行", _confirm, primary=True, padx=18, pady=8)
+        btn_ok.pack(side="right")
+        _flat_button(bar, "取消", dlg.destroy, padx=14, pady=8).pack(side="right", padx=(0, self._s(8)))
+        rounds_entry.bind("<Return>", _confirm)
+        dlg.bind("<Return>", _confirm)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        _update_preview()
+
+        dlg.update_idletasks()
+        sw, sh = get_screen_size()
+        ww = dlg.winfo_reqwidth() + self._s(10)
+        wh = dlg.winfo_reqheight() + self._s(10)
+        dlg.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 3)}")
+        try:
+            dlg.grab_set()
+            dlg.lift()
+            dlg.focus_force()
+            rounds_entry.focus_set()
+            rounds_entry.select_range(0, "end")
+        except Exception:
+            pass
+        self.root.wait_window(dlg)
+        self._credits_dialog_open = False
+        self._credits_dialog = None
+        return result["value"]
+
+    def _start_with_rounds(self, rounds: int, balance: int, max_items: int) -> None:
+        cfg = self._collect_config()
+        unit = cfg.cost_unit or "信用点"
+        spent, targets, total, remain = cfg.plan_rounds(rounds, balance, max_items)
+        if not targets:
+            messagebox.showwarning("无法开始", f"余额 {balance:,} 不足一件（每件 {cfg.cost_per_item} {unit}）。")
+            return
+        cfg.credits_to_spend = spent
+        cfg.round_targets = targets
+        cfg.rounds = len(targets)
+        cfg.items_per_round = targets[0]
+        cfg.last_credit_balance = max(0, int(balance))
+        self.config.credits_to_spend = spent
+        self.config.last_credit_balance = max(0, int(balance))
+        try:
+            self.config.save(CONFIG_PATH)
+        except Exception:
+            pass
+        ok, msg = self.engine.start(cfg, countdown_sec=2.0)
+        if not ok:
+            _beep(340, 140)
+            messagebox.showwarning("尚未完成准备", msg)
+            return
+        _beep(960, 85)
+        self.btn_start.configure(text="⏸ 暂停 / 继续 (F8)")
+        replay_txt = "（首轮录制，后续极速回放）" if len(targets) > 1 else ""
+        self._append_log(
+            f"▶ 本次计划：{len(targets)} 轮 · {total} 件 · 实花 {spent:,} {unit} · "
+            f"剩余约 {remain:,} {unit} · 预计 +{total * cfg.estimated_xp_per_item():,} 经验{replay_txt}"
+        )
+
+    def _start_plain(self, cfg: MacroConfig) -> None:
+        """仅入队测试 / 只购买：不弹轮数窗口，按容量上限直接启动。"""
+        spent, targets, total = cfg.plan_round_targets(0)
+        if not targets:
+            messagebox.showwarning("无法开始", "保险库没有空位或配置不足。")
+            return
+        cfg.credits_to_spend = spent
+        cfg.round_targets = targets
+        cfg.rounds = len(targets)
+        cfg.items_per_round = targets[0]
+        self.config.credits_to_spend = spent
+        try:
+            self.config.save(CONFIG_PATH)
+        except Exception:
+            pass
+        ok, msg = self.engine.start(cfg, countdown_sec=2.0)
+        if not ok:
+            _beep(340, 140)
+            messagebox.showwarning("尚未完成准备", msg)
+            return
+        _beep(960, 85)
+        self.btn_start.configure(text="⏸ 暂停 / 继续 (F8)")
+        self._append_log(f"▶ 本次计划：{len(targets)} 轮 · {total} 件 · 预计花费 {spent:,} {cfg.cost_unit}")
 
     def _on_hotkey_f9(self) -> None:
-        if self._wizard_idx >= 0:
+        if getattr(self, "_credits_dialog_open", False) and getattr(self, "_credits_dialog", None) is not None:
+            try:
+                self._credits_dialog.destroy()
+            except Exception:
+                pass
+            return
+        if getattr(self, "_capacity_reading", False):
+            cancel = getattr(self, "_capacity_cancel", None)
+            if cancel is not None:
+                cancel.set()
+            self._capacity_reading = False
+            self.hud.hide()
+            self.var_run_status.set("待机 · 已取消")
+            _beep(420, 80)
+            return
+        if self._wizard_idx >= 0 or getattr(self, "_snip_active", False):
+            if getattr(self, "_snip_active", False):
+                self._snip_active = False
+                self._snip_token = getattr(self, "_snip_token", 0) + 1
             self._cancel_calibration()
             _beep(420, 80)
             return
@@ -1484,239 +1855,330 @@ class MarathonSimpleApp:
             self.engine.stop("按下 F9 紧急停止")
             _beep(360, 140)
 
-    # ---------------- 全中文高级微调弹窗 ----------------
+    # ---------------- 高级设置弹窗 ----------------
 
     def _open_advanced_dialog(self) -> None:
         if self._adv_win is not None and self._adv_win.winfo_exists():
             self._adv_win.lift()
             return
+        if self.engine.is_running:
+            return
 
         win = tk.Toplevel(self.root)
-        win.title("高级微调（购买方式、分类切换与转化确认）")
-        win.resizable(True, True)
+        win.title("高级设置")
+        win.configure(bg=PAPER)
         self._adv_win = win
+        cfg = self.config
 
-        cfg = self._collect_config()
         v_armory_sw = tk.StringVar(value=_rev(SWITCH_MODE_LABELS).get(cfg.armory_switch_mode, "点击标签/图标"))
         v_armory_key = tk.StringVar(value=cfg.armory_switch_key)
         v_buy_mode = tk.StringVar(
-            value=_rev(BUY_MODE_LABELS).get(cfg.buy_action_mode, "按住 Ctrl + 长按左键（购买并放入保险库，推荐）")
+            value=_rev(BUY_MODE_LABELS).get(cfg.buy_action_mode, "右键商品 → 购买并放入保险库（四点引导）")
         )
         v_buy_key = tk.StringVar(value=cfg.buy_key)
-        v_buy_hold = tk.DoubleVar(value=cfg.buy_hold_sec)
-
+        v_buy_hold = tk.StringVar(value=f"{cfg.buy_hold_sec:.2f}")
+        v_buy_interval = tk.StringVar(value=str(int(round(cfg.buy_interval_sec * 1000))))
+        v_buy_menu = tk.StringVar(value=str(int(round(cfg.buy_menu_delay_sec * 1000))))
         v_vault_sw = tk.StringVar(value=_rev(SWITCH_MODE_LABELS).get(cfg.vault_switch_mode, "点击标签/图标"))
         v_vault_key = tk.StringVar(value=cfg.vault_switch_key)
         v_cat_mode = tk.StringVar(value=_rev(SWITCH_MODE_LABELS).get(cfg.vault_category_mode, "点击标签/图标"))
         v_cat_key = tk.StringVar(value=cfg.vault_category_key)
         v_queue_key = tk.StringVar(value=cfg.queue_item_key)
-
-        v_thresh_pct = tk.IntVar(value=int(round(cfg.vision_threshold * 100)))
-        v_batch_size = tk.IntVar(value=cfg.convert_batch_size)
-        v_buy_cap = tk.IntVar(value=cfg.max_buy_cap_per_round)
-        v_scroll_down = tk.IntVar(value=cfg.vault_scroll_down_notches)
-        v_scroll_pages = tk.IntVar(value=cfg.vault_scroll_up_pages)
-        v_scroll_up = tk.IntVar(value=cfg.vault_scroll_up_notches)
-
+        v_thresh = tk.StringVar(value=str(int(round(cfg.vision_threshold * 100))))
+        v_buy_cap = tk.StringVar(value=str(cfg.max_buy_cap_per_round))
+        v_notches = tk.StringVar(value=str(cfg.scroll_notches))
+        v_settle = tk.StringVar(value=str(cfg.scroll_settle_ms))
+        v_limit = tk.StringVar(value=str(cfg.scroll_limit))
+        v_slot = tk.StringVar(value=str(cfg.item_slot_size))
+        v_reserve = tk.StringVar(value=str(cfg.vault_reserve_slots))
+        v_grey = tk.BooleanVar(value=cfg.vision_grey_rarity_only)
         v_open_conv = tk.StringVar(value=_rev(OPEN_CONV_LABELS).get(cfg.converter_open_mode, "点击左上角绿色转化器图标"))
         v_open_key = tk.StringVar(value=cfg.converter_open_key)
         v_confirm_mode = tk.StringVar(
             value=_rev(CONFIRM_CONV_LABELS).get(
-                cfg.converter_confirm_mode,
-                "智能双保险（悬停绿色按钮长按左键 + 未转化自动补长按 C，推荐）",
+                cfg.converter_confirm_mode, "悬停绿色按钮长按键盘快捷键（默认 C）"
             )
         )
         v_confirm_key = tk.StringVar(value=cfg.converter_confirm_key)
-        v_confirm_hold = tk.DoubleVar(value=cfg.converter_hold_sec)
-        v_exit_mode = tk.StringVar(
-            value=_rev(EXIT_CONV_LABELS).get(cfg.converter_exit_mode, "不关闭（直接进入下一轮）")
-        )
-        v_win_kw = tk.StringVar(value=self.var_window_kw.get())
+        v_confirm_hold = tk.StringVar(value=f"{cfg.converter_hold_sec:.2f}")
+        v_exit_mode = tk.StringVar(value=_rev(EXIT_CONV_LABELS).get(cfg.converter_exit_mode, "不关闭（直接进入下一轮）"))
+        v_replay_speed = tk.StringVar(value=f"{cfg.replay_speed:g}")
+        v_ui_switch = tk.StringVar(value=f"{cfg.ui_switch_delay_sec:.2f}")
+        v_replay_ui = tk.StringVar(value=f"{cfg.replay_ui_delay_sec:.2f}")
+        v_replay_scroll_settle = tk.StringVar(value=f"{cfg.replay_scroll_settle_sec:.2f}")
+        v_replay_scroll_step = tk.StringVar(value=f"{cfg.replay_scroll_step_sec:.3f}")
+        v_credit_reserve = tk.StringVar(value=str(cfg.credit_reserve))
+        v_bonus = tk.StringVar(value=str(cfg.traxus_bonus_pct))
+        v_win_kw = tk.StringVar(value=cfg.window_title_keyword)
+        v_require_focus = tk.BooleanVar(value=cfg.require_window_focus)
+        v_corner = tk.BooleanVar(value=cfg.enable_corner_failsafe)
 
-        pad = ttk.Frame(win, padding=self._s(12))
-        pad.pack(fill="both", expand=True)
+        body = tk.Frame(win, bg=PAPER, padx=self._s(12), pady=self._s(10))
+        body.pack(fill="both", expand=True)
+        cols = tk.Frame(body, bg=PAPER)
+        cols.pack(fill="both", expand=True)
+        left = tk.Frame(cols, bg=PAPER)
+        left.pack(side="left", fill="both", expand=True, padx=(0, self._s(6)))
+        right = tk.Frame(cols, bg=PAPER)
+        right.pack(side="left", fill="both", expand=True)
 
-        def add_row(parent: ttk.Frame, row: int, text: str, widget_fn: Callable[[ttk.Frame], None]) -> None:
-            ttk.Label(parent, text=text, width=16, anchor="w").grid(row=row, column=0, sticky="w", pady=self._s(3))
-            holder = ttk.Frame(parent)
-            holder.grid(row=row, column=1, sticky="we", pady=self._s(3))
-            widget_fn(holder)
+        def section(parent: tk.Frame, title: str) -> tk.Frame:
+            f = tk.LabelFrame(
+                parent, text=f" {title} ", bg=CARD, fg="#1e40af",
+                font=("Microsoft YaHei UI", 9, "bold"), padx=self._s(10), pady=self._s(6), bd=1, relief="solid",
+            )
+            f.pack(fill="x", pady=(0, self._s(8)))
+            f.columnconfigure(1, weight=1)
+            return f
 
-        f1 = ttk.LabelFrame(pad, text="1. 军械库购买方式", padding=self._s(8))
-        f1.pack(fill="x", pady=(0, self._s(8)))
-        add_row(
-            f1,
-            0,
-            "切到军械库方式：",
-            lambda h: (
-                ttk.Combobox(h, textvariable=v_armory_sw, values=list(SWITCH_MODE_LABELS.keys()), state="readonly", width=16).pack(side="left", padx=(0, self._s(8))),
-                ttk.Label(h, text="快捷键:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_armory_key, width=6).pack(side="left", padx=4),
-            ),
-        )
-        add_row(
-            f1,
-            1,
-            "如何买下商品：",
-            lambda h: ttk.Combobox(h, textvariable=v_buy_mode, values=list(BUY_MODE_LABELS.keys()), state="readonly", width=40).pack(side="left"),
-        )
-        add_row(
-            f1,
-            2,
-            "购买按住/按键：",
-            lambda h: (
-                ttk.Label(h, text="长按(秒):").pack(side="left"),
-                ttk.Spinbox(h, from_=0.05, to=4.0, increment=0.05, textvariable=v_buy_hold, width=6).pack(side="left", padx=(4, 12)),
-                ttk.Label(h, text="快捷键:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_buy_key, width=6).pack(side="left", padx=4),
-            ),
-        )
+        def row(f: tk.Frame, r: int, text: str, builder: Callable[[tk.Frame], None]) -> None:
+            tk.Label(
+                f, text=text, bg=CARD, fg="#334155", anchor="w", width=13, font=("Microsoft YaHei UI", 9)
+            ).grid(row=r, column=0, sticky="w", pady=self._s(3))
+            holder = tk.Frame(f, bg=CARD)
+            holder.grid(row=r, column=1, sticky="we", pady=self._s(3))
+            builder(holder)
 
-        f2 = ttk.LabelFrame(pad, text="2. 保险库分类与视觉识图", padding=self._s(8))
-        f2.pack(fill="x", pady=(0, self._s(8)))
-        add_row(
-            f2,
-            0,
-            "切到保险库方式：",
-            lambda h: (
-                ttk.Combobox(h, textvariable=v_vault_sw, values=list(SWITCH_MODE_LABELS.keys()), state="readonly", width=16).pack(side="left", padx=(0, self._s(8))),
-                ttk.Label(h, text="快捷键:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_vault_key, width=6).pack(side="left", padx=4),
-            ),
-        )
-        add_row(
-            f2,
-            1,
-            "切物品分类方式：",
-            lambda h: (
-                ttk.Combobox(h, textvariable=v_cat_mode, values=list(SWITCH_MODE_LABELS.keys()), state="readonly", width=16).pack(side="left", padx=(0, self._s(8))),
-                ttk.Label(h, text="快捷键:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_cat_key, width=6).pack(side="left", padx=4),
-            ),
-        )
-        add_row(
-            f2,
-            2,
-            "识图与攒批转化：",
-            lambda h: (
-                ttk.Label(h, text="阈值:").pack(side="left"),
-                ttk.Spinbox(h, from_=65, to=97, increment=1, textvariable=v_thresh_pct, width=4).pack(side="left", padx=(2, 8)),
-                ttk.Label(h, text="攒满转化(件):").pack(side="left"),
-                ttk.Spinbox(h, from_=4, to=40, increment=2, textvariable=v_batch_size, width=4).pack(side="left", padx=(2, 8)),
-                ttk.Label(h, text="单轮封顶(0不限):").pack(side="left"),
-                ttk.Spinbox(h, from_=0, to=500, increment=10, textvariable=v_buy_cap, width=5).pack(side="left", padx=2),
-            ),
-        )
-        add_row(
-            f2,
-            3,
-            "回顶与下滚翻页：",
-            lambda h: (
-                ttk.Label(h, text="回顶格数:").pack(side="left"),
-                ttk.Spinbox(h, from_=0, to=80, textvariable=v_scroll_down, width=4).pack(side="left", padx=(2, 8)),
-                ttk.Label(h, text="页数上限:").pack(side="left"),
-                ttk.Spinbox(h, from_=1, to=20, textvariable=v_scroll_pages, width=4).pack(side="left", padx=(2, 8)),
-                ttk.Label(h, text="每次下滚:").pack(side="left"),
-                ttk.Spinbox(h, from_=1, to=20, textvariable=v_scroll_up, width=4).pack(side="left", padx=2),
-            ),
-        )
+        def lbl(parent: tk.Frame, text: str) -> tk.Label:
+            return tk.Label(parent, text=text, bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8))
 
-        f3 = ttk.LabelFrame(pad, text="3. 转换物质与最终确认", padding=self._s(8))
-        f3.pack(fill="x", pady=(0, self._s(10)))
-        add_row(
-            f3,
-            0,
-            "加入转化器键：",
-            lambda h: (
-                ttk.Entry(h, textvariable=v_queue_key, width=6).pack(side="left"),
-                ttk.Label(h, text="（默认 C）", foreground="#555555").pack(side="left", padx=(6, 14)),
-                ttk.Label(h, text="窗口关键词:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_win_kw, width=12).pack(side="left", padx=4),
-            ),
+        f1 = section(left, "1. 军械库购买")
+        row(f1, 0, "切到军械库", lambda h: (
+            ttk.Combobox(h, textvariable=v_armory_sw, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
+            lbl(h, " 快捷键").pack(side="left"),
+            ttk.Entry(h, textvariable=v_armory_key, width=5).pack(side="left", padx=4),
+        ))
+        row(f1, 1, "如何买下商品", lambda h: ttk.Combobox(
+            h, textvariable=v_buy_mode, values=list(BUY_MODE_LABELS), state="readonly", width=36
+        ).pack(side="left"))
+        row(f1, 2, "购买参数", lambda h: (
+            lbl(h, "长按秒").pack(side="left"),
+            ttk.Spinbox(h, from_=0.05, to=4.0, increment=0.05, textvariable=v_buy_hold, width=5).pack(side="left", padx=(2, 8)),
+            lbl(h, "按键").pack(side="left"),
+            ttk.Entry(h, textvariable=v_buy_key, width=4).pack(side="left", padx=2),
+            lbl(h, " 间隔ms").pack(side="left"),
+            ttk.Spinbox(h, from_=0, to=60000, increment=10, textvariable=v_buy_interval, width=5).pack(side="left", padx=2),
+            lbl(h, " 菜单ms").pack(side="left"),
+            ttk.Spinbox(h, from_=0, to=60000, increment=10, textvariable=v_buy_menu, width=5).pack(side="left", padx=2),
+        ))
+
+        f2 = section(left, "2. 保险库与识图")
+        row(f2, 0, "切到保险库", lambda h: (
+            ttk.Combobox(h, textvariable=v_vault_sw, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
+            lbl(h, " 快捷键").pack(side="left"),
+            ttk.Entry(h, textvariable=v_vault_key, width=5).pack(side="left", padx=4),
+        ))
+        row(f2, 1, "切物品分类", lambda h: (
+            ttk.Combobox(h, textvariable=v_cat_mode, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
+            lbl(h, " 快捷键").pack(side="left"),
+            ttk.Entry(h, textvariable=v_cat_key, width=5).pack(side="left", padx=4),
+        ))
+        row(f2, 2, "识图与上限", lambda h: (
+            lbl(h, "阈值").pack(side="left"),
+            ttk.Spinbox(h, from_=65, to=97, increment=1, textvariable=v_thresh, width=4).pack(side="left", padx=(2, 8)),
+            ttk.Checkbutton(h, text="灰装安全锁", variable=v_grey).pack(side="left", padx=(0, 8)),
+            lbl(h, "单轮封顶").pack(side="left"),
+            ttk.Spinbox(h, from_=0, to=500, increment=10, textvariable=v_buy_cap, width=4).pack(side="left", padx=2),
+        ))
+        row(f2, 3, "滚动参数", lambda h: (
+            lbl(h, "每次格").pack(side="left"),
+            ttk.Spinbox(h, from_=1, to=20, textvariable=v_notches, width=3).pack(side="left", padx=(2, 8)),
+            lbl(h, "等待ms").pack(side="left"),
+            ttk.Spinbox(h, from_=50, to=5000, increment=50, textvariable=v_settle, width=5).pack(side="left", padx=(2, 8)),
+            lbl(h, "上限").pack(side="left"),
+            ttk.Spinbox(h, from_=0, to=1000, textvariable=v_limit, width=4).pack(side="left", padx=2),
+        ))
+        row(f2, 4, "占格与预留", lambda h: (
+            lbl(h, "单件占格").pack(side="left"),
+            ttk.Combobox(h, textvariable=v_slot, values=[1, 2, 4], state="readonly", width=3).pack(side="left", padx=(2, 10)),
+            lbl(h, "预留格").pack(side="left"),
+            ttk.Spinbox(h, from_=0, to=50, textvariable=v_reserve, width=4).pack(side="left", padx=2),
+        ))
+
+        f3 = section(right, "3. 物质转化器确认")
+        row(f3, 0, "加入键/窗口", lambda h: (
+            ttk.Entry(h, textvariable=v_queue_key, width=5).pack(side="left"),
+            lbl(h, "（默认 C）  窗口关键词").pack(side="left"),
+            ttk.Entry(h, textvariable=v_win_kw, width=12).pack(side="left", padx=4),
+        ))
+        row(f3, 1, "打开转化器", lambda h: (
+            ttk.Combobox(h, textvariable=v_open_conv, values=list(OPEN_CONV_LABELS), state="readonly", width=22).pack(side="left"),
+            lbl(h, " 按键").pack(side="left"),
+            ttk.Entry(h, textvariable=v_open_key, width=4).pack(side="left", padx=3),
+        ))
+        row(f3, 2, "最终确认方式", lambda h: ttk.Combobox(
+            h, textvariable=v_confirm_mode, values=list(CONFIRM_CONV_LABELS), state="readonly", width=36
+        ).pack(side="left"))
+        row(f3, 3, "长按参数", lambda h: (
+            lbl(h, "按键").pack(side="left"),
+            ttk.Entry(h, textvariable=v_confirm_key, width=4).pack(side="left", padx=(2, 10)),
+            lbl(h, "长按秒").pack(side="left"),
+            ttk.Spinbox(h, from_=0.4, to=6.0, increment=0.1, textvariable=v_confirm_hold, width=5).pack(side="left", padx=2),
+        ))
+        row(f3, 4, "转化完成后", lambda h: ttk.Combobox(
+            h, textvariable=v_exit_mode, values=list(EXIT_CONV_LABELS), state="readonly", width=28
+        ).pack(side="left"))
+
+        f4 = section(right, "4. 界面间隔 · 滚动安全间隔 · 极速回放")
+        row(f4, 0, "回放倍速", lambda h: (
+            ttk.Spinbox(h, from_=1.0, to=8.0, increment=0.5, textvariable=v_replay_speed, width=5).pack(side="left"),
+            lbl(h, " ×（只压缩购买/C选中/等待；长按确认保留原时长）").pack(side="left"),
+        ))
+        row(f4, 1, "界面切换间隔", lambda h: (
+            ttk.Spinbox(h, from_=0.0, to=3.0, increment=0.05, textvariable=v_ui_switch, width=5).pack(side="left"),
+            lbl(h, " s 首轮  |  回放 ").pack(side="left"),
+            ttk.Spinbox(h, from_=0.0, to=3.0, increment=0.05, textvariable=v_replay_ui, width=5).pack(side="left"),
+            lbl(h, " s（军械库/保险库/分类/转化器开关后）").pack(side="left"),
+        ))
+        row(f4, 2, "滚动安全间隔", lambda h: (
+            lbl(h, "滚动后 ").pack(side="left"),
+            ttk.Spinbox(h, from_=0.0, to=3.0, increment=0.02, textvariable=v_replay_scroll_settle, width=5).pack(side="left"),
+            lbl(h, " s  每格 ").pack(side="left"),
+            ttk.Spinbox(h, from_=0.0, to=0.2, increment=0.002, textvariable=v_replay_scroll_step, width=5).pack(side="left"),
+            lbl(h, " s（回放滚动时等待列表停稳）").pack(side="left"),
+        ))
+        row(f4, 3, "保留信用点", lambda h: (
+            ttk.Spinbox(h, from_=0, to=10000000, increment=1000, textvariable=v_credit_reserve, width=8).pack(side="left"),
+            lbl(h, " （默认 20,000：自动剩这么多后计算轮数）").pack(side="left"),
+        ))
+        row(f4, 4, "Traxus 加成", lambda h: (
+            ttk.Combobox(h, textvariable=v_bonus, values=[0, 20, 50], state="readonly", width=4).pack(side="left"),
+            lbl(h, " %（仅武器方案生效）").pack(side="left"),
+        ))
+        row(f4, 5, "安全保护", lambda h: (
+            ttk.Checkbutton(h, text="切屏自动暂停", variable=v_require_focus).pack(side="left", padx=(0, 10)),
+            ttk.Checkbutton(h, text="鼠标甩左上角急停", variable=v_corner).pack(side="left"),
+        ))
+
+        f5 = tk.LabelFrame(
+            body, text=" 5. 重新录入 ", bg=CARD, fg="#1e40af",
+            font=("Microsoft YaHei UI", 9, "bold"), padx=self._s(10), pady=self._s(8), bd=1, relief="solid",
         )
-        add_row(
-            f3,
-            1,
-            "打开转化器方式：",
-            lambda h: (
-                ttk.Combobox(h, textvariable=v_open_conv, values=list(OPEN_CONV_LABELS.keys()), state="readonly", width=22).pack(side="left", padx=(0, 8)),
-                ttk.Label(h, text="按键:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_open_key, width=6).pack(side="left", padx=4),
-            ),
-        )
-        add_row(
-            f3,
-            2,
-            "最终确认方式：",
-            lambda h: ttk.Combobox(h, textvariable=v_confirm_mode, values=list(CONFIRM_CONV_LABELS.keys()), state="readonly", width=42).pack(side="left"),
-        )
-        add_row(
-            f3,
-            3,
-            "长按确认参数：",
-            lambda h: (
-                ttk.Label(h, text="按键:").pack(side="left"),
-                ttk.Entry(h, textvariable=v_confirm_key, width=6).pack(side="left", padx=(4, 12)),
-                ttk.Label(h, text="长按时长(秒):").pack(side="left"),
-                ttk.Spinbox(h, from_=0.4, to=6.0, increment=0.1, textvariable=v_confirm_hold, width=6).pack(side="left", padx=4),
-            ),
-        )
-        add_row(
-            f3,
-            4,
-            "转化完成后：",
-            lambda h: ttk.Combobox(h, textvariable=v_exit_mode, values=list(EXIT_CONV_LABELS.keys()), state="readonly", width=28).pack(side="left"),
-        )
+        f5.pack(fill="x", pady=(0, self._s(8)))
+
+        def _repoint_all() -> None:
+            win.destroy()
+            self._start_guide()
+
+        def _tutorial_from_adv() -> None:
+            win.destroy()
+            self._show_tutorial_dialog(first_time=False)
+
+        f5_bar = tk.Frame(f5, bg=CARD)
+        f5_bar.pack(fill="x")
+        _flat_button(
+            f5_bar, "打开一键录入向导（按提示 F6 录点 / F5 拖框）", _repoint_all, primary=True, padx=10, pady=8
+        ).pack(side="left", fill="x", expand=True, padx=(0, self._s(6)))
+        _flat_button(f5_bar, "查看使用教程", _tutorial_from_adv, padx=12, pady=8).pack(side="left")
 
         def save_and_close() -> None:
-            self.config.armory_switch_mode = SWITCH_MODE_LABELS[v_armory_sw.get()]
-            self.config.armory_switch_key = v_armory_key.get().strip()
-            self.config.buy_action_mode = BUY_MODE_LABELS[v_buy_mode.get()]
-            self.config.buy_key = v_buy_key.get().strip() or "f"
-            self.config.buy_hold_sec = float(v_buy_hold.get())
-            self.config.vault_switch_mode = SWITCH_MODE_LABELS[v_vault_sw.get()]
-            self.config.vault_switch_key = v_vault_key.get().strip()
-            self.config.vault_category_mode = SWITCH_MODE_LABELS[v_cat_mode.get()]
-            self.config.vault_category_key = v_cat_key.get().strip() or "s"
-            self.config.vault_scan_mode = "vision"
-            self.config.vision_threshold = max(0.65, min(0.97, float(v_thresh_pct.get()) / 100.0))
-            self.config.convert_batch_size = max(4, min(40, int(v_batch_size.get())))
-            self.config.max_buy_cap_per_round = max(0, int(v_buy_cap.get()))
-            self.config.vault_scroll_down_notches = max(0, int(v_scroll_down.get()))
-            self.config.vault_scroll_up_pages = max(1, int(v_scroll_pages.get()))
-            self.config.vault_scroll_up_notches = max(1, int(v_scroll_up.get()))
-            self.config.queue_item_key = v_queue_key.get().strip() or "c"
-            self.config.converter_open_mode = OPEN_CONV_LABELS[v_open_conv.get()]
-            self.config.converter_open_key = v_open_key.get().strip() or "d"
-            self.config.converter_confirm_mode = CONFIRM_CONV_LABELS[v_confirm_mode.get()]
-            self.config.converter_confirm_key = v_confirm_key.get().strip() or "c"
-            self.config.converter_hold_sec = float(v_confirm_hold.get())
-            self.config.converter_exit_mode = EXIT_CONV_LABELS[v_exit_mode.get()]
-            self.var_window_kw.set(v_win_kw.get().strip() or "Marathon")
-            self._save_config()
-            self._recalc_auto_max_buy()
+            try:
+                notches = int(v_notches.get())
+                settle = int(v_settle.get())
+                limit = int(v_limit.get())
+                thresh = int(v_thresh.get())
+                buy_cap = int(v_buy_cap.get())
+                slot = int(v_slot.get())
+                reserve = int(v_reserve.get())
+                buy_hold = float(v_buy_hold.get())
+                hold = float(v_confirm_hold.get())
+                speed = float(v_replay_speed.get())
+                ui_switch = float(v_ui_switch.get())
+                replay_ui = float(v_replay_ui.get())
+                scroll_settle = float(v_replay_scroll_settle.get())
+                scroll_step = float(v_replay_scroll_step.get())
+                interval = int(v_buy_interval.get())
+                menu = int(v_buy_menu.get())
+                bonus = int(v_bonus.get())
+                credit_reserve = int(v_credit_reserve.get())
+                if not (1 <= notches <= 20 and 50 <= settle <= 5000 and 0 <= limit <= 1000):
+                    raise ValueError("滚动：每次 1–20 格，等待 50–5000 毫秒，上限 0–1000 次。")
+                if not (65 <= thresh <= 97 and 0 <= buy_cap <= 500 and 0 <= interval <= 60000 and 0 <= menu <= 60000):
+                    raise ValueError("阈值 65–97，封顶 0–500，间隔/菜单等待 0–60000 毫秒。")
+                if not (0.05 <= buy_hold <= 4.0 and 0.4 <= hold <= 6.0 and 1.0 <= speed <= 8.0):
+                    raise ValueError("购买长按 0.05–4 秒，确认长按 0.4–6 秒，回放倍速 1–8。")
+                if not (0.0 <= ui_switch <= 3.0 and 0.0 <= replay_ui <= 3.0 and 0.0 <= scroll_settle <= 3.0):
+                    raise ValueError("界面切换间隔 0–3 秒，滚动后等待 0–3 秒。")
+                if not (0.0 <= scroll_step <= 0.2):
+                    raise ValueError("滚轮每格间隔 0–0.2 秒。")
+                if slot not in (1, 2, 4) or not (0 <= reserve <= 50):
+                    raise ValueError("单件占格 1/2/4，预留 0–50。")
+                if not (0 <= credit_reserve <= 10000000):
+                    raise ValueError("保留信用点 0–10,000,000。")
+            except ValueError as exc:
+                msg = str(exc)
+                if "could not convert" in msg or not msg:
+                    msg = "请检查数值格式（整数/小数）。"
+                messagebox.showwarning("设置格式错误", msg, parent=win)
+                return
+
+            c = self.config
+            c.armory_switch_mode = SWITCH_MODE_LABELS[v_armory_sw.get()]
+            c.armory_switch_key = v_armory_key.get().strip()
+            c.buy_action_mode = BUY_MODE_LABELS[v_buy_mode.get()]
+            c.buy_key = v_buy_key.get().strip() or "f"
+            c.buy_hold_sec = buy_hold
+            c.buy_interval_sec = interval / 1000.0
+            c.buy_menu_delay_sec = menu / 1000.0
+            c.vault_switch_mode = SWITCH_MODE_LABELS[v_vault_sw.get()]
+            c.vault_switch_key = v_vault_key.get().strip()
+            c.vault_category_mode = SWITCH_MODE_LABELS[v_cat_mode.get()]
+            c.vault_category_key = v_cat_key.get().strip() or "s"
+            c.vault_scan_mode = "vision"
+            c.vision_threshold = max(0.65, min(0.97, thresh / 100.0))
+            c.vision_grey_rarity_only = bool(v_grey.get())
+            c.max_buy_cap_per_round = buy_cap
+            c.scroll_notches = notches
+            c.scroll_settle_ms = settle
+            c.scroll_limit = limit
+            c.item_slot_size = slot
+            c.vault_reserve_slots = reserve
+            c.queue_item_key = v_queue_key.get().strip() or "c"
+            c.converter_open_mode = OPEN_CONV_LABELS[v_open_conv.get()]
+            c.converter_open_key = v_open_key.get().strip() or "d"
+            c.converter_confirm_mode = CONFIRM_CONV_LABELS[v_confirm_mode.get()]
+            c.converter_confirm_key = v_confirm_key.get().strip() or "c"
+            c.converter_hold_sec = hold
+            c.converter_exit_mode = EXIT_CONV_LABELS[v_exit_mode.get()]
+            c.replay_speed = max(1.0, min(8.0, speed))
+            c.ui_switch_delay_sec = ui_switch
+            c.replay_ui_delay_sec = replay_ui
+            c.replay_scroll_settle_sec = scroll_settle
+            c.replay_scroll_step_sec = scroll_step
+            c.credit_reserve = credit_reserve
+            c.traxus_bonus_pct = bonus if c.get_preset_meta().get("supports_traxus", False) else 0
+            c.window_title_keyword = v_win_kw.get().strip() or "Marathon"
+            c.require_window_focus = bool(v_require_focus.get())
+            c.enable_corner_failsafe = bool(v_corner.get())
+            self.var_window_kw.set(c.window_title_keyword)
+            try:
+                c.save(CONFIG_PATH)
+            except Exception:
+                pass
+            self._refresh_capacity_text()
             self._refresh_calib_summary()
-            self._append_log("💾 高级微调设置已保存")
+            self._append_log("💾 高级设置已保存")
             win.destroy()
 
-        btn_bar = ttk.Frame(pad)
-        btn_bar.pack(fill="x")
-        ttk.Button(btn_bar, text="保存并关闭", style="Primary.TButton", command=save_and_close).pack(side="right")
-        ttk.Button(btn_bar, text="取消", command=win.destroy).pack(side="right", padx=(0, self._s(8)))
+        bar = tk.Frame(body, bg=PAPER)
+        bar.pack(fill="x")
+        _flat_button(bar, "保存并关闭", save_and_close, primary=True, padx=18, pady=8).pack(side="right")
+        _flat_button(bar, "取消", win.destroy, padx=14, pady=8).pack(side="right", padx=(0, self._s(8)))
 
         win.update_idletasks()
         sw, sh = get_screen_size()
-        ww = min(win.winfo_reqwidth() + self._s(20), sw - self._s(60))
-        wh = min(win.winfo_reqheight() + self._s(16), sh - self._s(80))
-        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
+        ww = min(win.winfo_reqwidth() + self._s(20), sw - self._s(40))
+        wh = min(win.winfo_reqheight() + self._s(16), sh - self._s(70))
+        win.geometry(f"{ww}x{wh}+{max(0, (sw - ww) // 2)}+{max(0, (sh - wh) // 2)}")
 
     # ---------------- 状态刷新与退出 ----------------
 
     def _on_stats(self, st: RunStats) -> None:
-        if st.state == "idle":
-            self.btn_start.configure(text="▶ 开始全自动运行 (F8)")
+        idle = st.state == "idle"
+        if idle:
+            self.btn_start.configure(text="▶ 开始 (F8)")
             self.var_run_status.set(f"待机 · {st.phase_text}")
-            if self._wizard_idx < 0:
+            if self._wizard_idx < 0 and not self._capacity_reading and not self._credits_dialog_open:
                 self.hud.hide()
             return
 
@@ -1749,14 +2211,22 @@ class MarathonSimpleApp:
                 fn()
         except queue.Empty:
             pass
-        self.root.after(50, self._poll_ui_queue)
+        finally:
+            self.root.after(50, self._poll_ui_queue)
 
     def _poll_live_status(self) -> None:
         x, y = get_cursor_pos()
         sw, sh = get_screen_size()
         title = get_foreground_window_title()
-        short_title = title if len(title) <= 22 else title[:19] + "..."
-        self.var_footer.set(f"作者：{APP_AUTHOR} | {sw}×{sh} | 鼠标({x},{y}) | 窗口:{short_title or '无'}")
+        short_title = title if len(title) <= 20 else title[:17] + "..."
+        self.var_footer.set(f"作者：{APP_AUTHOR} | {sw}×{sh} | 鼠标({x},{y}) | {short_title or '无'}")
+        if 0 <= self._wizard_idx < len(self._wizard_steps):
+            try:
+                client = get_game_client(self.var_window_kw.get().strip() or "Marathon")
+                self.hud.reposition(client)
+                self.var_footer.set(f"游戏 {client[2]}×{client[3]}  |  窗口内 ({x-client[0]}, {y-client[1]})")
+            except ValueError:
+                self.hud.reposition()
         self.root.after(150, self._poll_live_status)
 
     def _on_close(self) -> None:
@@ -1766,6 +2236,8 @@ class MarathonSimpleApp:
             self.driver.release_all()
             self._save_config()
             self.hud.destroy()
+            if self._credits_dialog is not None and self._credits_dialog.winfo_exists():
+                self._credits_dialog.destroy()
         except Exception:
             pass
         self.root.destroy()
@@ -1774,7 +2246,9 @@ class MarathonSimpleApp:
 def main() -> None:
     enable_dpi_awareness()
     root = tk.Tk()
-    MarathonSimpleApp(root, show_startup_disclaimer=True)
+    app = MarathonSimpleApp(root, show_startup_disclaimer=True)
+    if "--guide" in sys.argv and app.config.disclaimer_accepted:
+        root.after(300, app._start_guide)
     root.mainloop()
 
 
