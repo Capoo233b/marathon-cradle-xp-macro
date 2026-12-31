@@ -249,8 +249,8 @@ class MacroUnitTests(unittest.TestCase):
         ui._append_log = Mock()
         ui._snip_active = False
         ui._wizard_steps = [
-            ("point", "armory_tab_point", "商店 · 军械库", "移到军械库标签按 F6"),
-            ("point", "buy_confirm_point", "购买入库", "移到购买并放入保险库按 F6"),
+            ("point", "armory_tab_point", "商店 · 军械库", "移到军械库标签，右键标记"),
+            ("point", "buy_confirm_point", "购买入库", "移到购买并放入保险库，右键标记"),
         ]
         ui._wizard_idx = 0
         ui._wizard_client_size = None
@@ -259,13 +259,13 @@ class MacroUnitTests(unittest.TestCase):
                 patch("app.get_cursor_pos", side_effect=[(10, 10), (150, 70), (430, 450)]), \
                 patch("app.CONFIG_PATH", Path(folder) / "test.json") as path:
             # 鼠标不在游戏画面内：不保存、不前进
-            ui._on_hotkey_f6()
+            ui._record_wizard_point()
             self.assertEqual(ui._wizard_idx, 0)
             self.assertFalse(path.exists())
-            ui._on_hotkey_f6()
+            ui._record_wizard_point()
             self.assertEqual(ui._wizard_idx, 1)
             self.assertEqual(ui.config.armory_tab_point, Point(70, 20, True, 1280, 720))
-            ui._on_hotkey_f6()
+            ui._record_wizard_point()
             self.assertEqual(ui._wizard_idx, -1)
             saved = MacroConfig.load(path)
             self.assertEqual(saved.buy_action_mode, "menu_then_buy")
@@ -284,21 +284,64 @@ class MacroUnitTests(unittest.TestCase):
         self.assertEqual(cfg.vision_park_point(), (1858, 303))
         self.assertEqual(cfg.for_window((20, 30, 1920, 1080)).vision_park_point(), (1878, 333))
 
-    def test_wizard_region_step_requires_f5_and_vault_rect(self):
+    def test_wizard_y_arms_and_n_skips(self):
         from app import MarathonSimpleApp
 
         ui = MarathonSimpleApp.__new__(MarathonSimpleApp)
         ui.engine = Mock(is_running=False)
+        ui.config = MacroConfig(disclaimer_accepted=True, buy_action_mode="menu_then_buy")
         ui._snip_active = False
-        ui._wizard_steps = [("vault_area", "vault_search", "保险库识图区", "按 F5 拖框")]
-        ui._wizard_idx = 0
+        ui._credits_dialog_open = False
+        ui._capacity_reading = False
+        ui._rmouse_block_until = 0.0
+        ui._wizard_armed = False
         ui.hud = Mock()
         ui.root = Mock()
         ui._append_log = Mock()
+        ui.var_action_hint = Mock()
+        ui.var_run_status = Mock()
+        ui._refresh_calib_summary = Mock()
+        ui._collect_config = lambda: MacroConfig.from_dict(ui.config.to_dict())
+        ui._wizard_steps = [
+            ("point", "armory_tab_point", "商店 · 军械库", "移到军械库标签，右键标记"),
+            ("vault_area", "vault_search", "保险库识图区", "画面定格后左键拖框"),
+        ]
+        ui._wizard_idx = 0
+        ui._wizard_client_size = None
+        ui._wizard_start_region_snip = Mock()
+        ui._record_wizard_point = Mock()
         with patch("app._beep"):
-            ui._on_hotkey_f6()  # 区域步骤按 F6 无效，停留在原步骤
+            # 未按 Y 开始录入时，右键不标记（避免在游戏里右键开菜单时误采点）
+            ui._on_rmouse_click()
+            self.assertFalse(ui._record_wizard_point.called)
+            # 按 Y 开始录入后，右键才标记
+            ui._on_hotkey_y()
+            self.assertTrue(ui._wizard_armed)
+            ui._on_rmouse_click()
+            ui._record_wizard_point.assert_called_once()
+            # 未录入时按 N 不能跳过
+            ui._on_hotkey_n()
             self.assertEqual(ui._wizard_idx, 0)
-            self.assertTrue(ui.hud.show.called)
+            # 已录入后按 N 跳过，进入拖框步骤（未开始录入，不自动定格）
+            ui.config.armory_tab_point = Point(10, 10, True, 1280, 720)
+            ui._on_hotkey_n()
+            self.assertEqual(ui._wizard_idx, 1)
+            self.assertFalse(ui._wizard_armed)
+            self.assertFalse(ui._wizard_start_region_snip.called)
+            # 拖框步骤：按 Y 开始录入 → 自动定格屏幕
+            ui._on_hotkey_y()
+            self.assertTrue(ui._wizard_armed)
+            ui._wizard_start_region_snip.assert_called_once_with("vault_area")
+            # 已录入的拖框步骤同样可以按 N 跳过
+            ui._wizard_steps = [("vault_area", "vault_search", "保险库识图区", "画面定格后左键拖框")]
+            ui._wizard_idx = 0
+            ui._wizard_armed = True
+            ui._snip_active = False
+            ui._snip_overlay = None
+            ui.config.vault_search_top_left = Point(794, 130, True, 1280, 720)
+            ui.config.vault_search_bottom_right = Point(1240, 589, True, 1280, 720)
+            ui._on_hotkey_n()
+            self.assertEqual(ui._wizard_idx, -1)
         cfg = MacroConfig(mode="queue_test", buy_action_mode="menu_then_buy")
         for key, _, _ in guide_steps(cfg):
             setattr(cfg, key, Point(100, 50, True, 1920, 1080))
@@ -306,6 +349,48 @@ class MacroUnitTests(unittest.TestCase):
         cfg.vault_search_bottom_right = Point(1860, 960, True, 1920, 1080)
         self.assertFalse(cfg.needs_vault_drag())
         self.assertEqual(cfg.get_capacity_ocr_rect()[1], 195)
+
+    def test_switch_keys_may_be_empty(self):
+        cfg = MacroConfig(
+            mode="full",
+            buy_action_mode="menu_then_buy",
+            armory_switch_mode="key",
+            armory_switch_key="",
+            vault_switch_mode="key",
+            vault_switch_key="",
+            vault_category_mode="key",
+            vault_category_key="",
+            converter_open_mode="key",
+            converter_open_key="d",
+        )
+        errors = cfg.validate(base_dir=Path("."))
+        self.assertFalse([e for e in errors if "快捷键" in e], errors)
+        self.assertEqual(MacroConfig.from_dict({**cfg.to_dict(), "vault_switch_key": ""}).vault_switch_key, "")
+
+    def test_converter_open_key_may_be_empty(self):
+        from engine import MacroEngine
+
+        cfg = MacroConfig(
+            mode="full",
+            buy_action_mode="menu_then_buy",
+            converter_open_mode="key",
+            converter_open_key="",
+            converter_confirm_mode="hold_lmb",
+            converter_exit_mode="none",
+        )
+        errors = cfg.validate(base_dir=Path("."))
+        self.assertFalse([e for e in errors if "快捷键" in e], errors)
+
+        driver = FakeDriver("Marathon")
+        eng = MacroEngine(driver=driver)
+        cfg.converter_hold_sec = 0.4
+        cfg.converter_open_delay_sec = 0.0
+        cfg.after_convert_delay_sec = 0.0
+        cfg.random_jitter_sec = 0.0
+        eng._confirm_conversion = lambda c: True
+        self.assertTrue(eng._open_and_confirm_converter(cfg, 1, 3, need_open=True))
+        self.assertFalse([e for e in driver.events if e[0] == "key_down"], driver.events)
+        self.assertEqual(eng.stats.converted_count, 3)
 
     def test_window_guide_and_scheme_roundtrip(self):
         cfg = MacroConfig(buy_action_mode="menu_then_buy")
@@ -1060,6 +1145,40 @@ class MacroUnitTests(unittest.TestCase):
 
         self.assertEqual(delays, [0.02, 0.45, 0.26, 0.022])
         self.assertEqual(scrolls, [(10, 0.012)])
+
+    def test_replay_scroll_uses_configured_values_even_without_recorded_wait(self) -> None:
+        from macro_record import MacroOp, RoundMacro
+
+        # 首轮滚动等待为 0 时不会录制 wait(scroll)；回放仍必须严格按“滚动后”设置等待
+        ops = [MacroOp("scroll", (10, 0.02)), MacroOp("scroll", (-10, 0.02))]
+        macro = RoundMacro(ops, [], [])
+        driver = FakeDriver()
+        engine = MacroEngine(driver)
+        cfg = MacroConfig(
+            mode="full",
+            replay_speed=4.0,
+            replay_scroll_settle_sec=0.5,
+            replay_scroll_step_sec=0.0,
+        )
+        delays: list[float] = []
+        scrolls: list[tuple[int, float]] = []
+        orig = driver.scroll_wheel
+        driver.scroll_wheel = lambda n, step_delay=0.035: (scrolls.append((n, step_delay)), orig(n, step_delay))
+        with patch.object(engine, "_sleep", side_effect=lambda s, _c: delays.append(s)):
+            engine._replay_round(macro, cfg, 2, 0)
+        # 每格 0 就是 0，不再回退成 0.0067；每次滚动后严格等待 0.5s
+        self.assertEqual(scrolls, [(10, 0.0), (-10, 0.0)])
+        self.assertEqual(delays, [0.5, 0.5])
+
+        # 首轮 _scroll_vault 也按同一个“每格”设置滚动（原来硬编码 0.02）
+        driver2 = FakeDriver()
+        eng2 = MacroEngine(driver2)
+        cfg2 = MacroConfig(replay_scroll_step_sec=0.004, scroll_settle_ms=50)
+        scrolls2: list[tuple[int, float]] = []
+        orig2 = driver2.scroll_wheel
+        driver2.scroll_wheel = lambda n, step_delay=0.035: (scrolls2.append((n, step_delay)), orig2(n, step_delay))
+        eng2._scroll_vault(100, 100, 10, cfg2, "上滚")
+        self.assertEqual(scrolls2, [(10, 0.004)])
 
     def test_run_loop_records_first_round_and_replays_next(self) -> None:
         from contextlib import nullcontext

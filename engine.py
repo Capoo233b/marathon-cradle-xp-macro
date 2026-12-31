@@ -320,7 +320,7 @@ class MacroEngine:
         notches: int,
         cfg: MacroConfig,
         label: str,
-        step_delay: float = 0.02,
+        step_delay: Optional[float] = None,
     ) -> None:
         self._check_safety(cfg)
         if self.driver.get_cursor_pos() != (x, y):
@@ -330,6 +330,11 @@ class MacroEngine:
             self._log(f"[预演] 滚轮滚动 ({notches:+d} 格) → {label}")
             self._sleep(0.12, cfg)
             return
+        if step_delay is None:
+            # 与回放共用同一个“滚轮每格间隔”设置（未设置时退回 0.02s）
+            step_delay = max(0.0, float(getattr(cfg, "replay_scroll_step_sec", 0.02)))
+            if step_delay <= 0:
+                step_delay = 0.0
         self.driver.scroll_wheel(notches, step_delay=step_delay)
         self._sleep(cfg.scroll_settle_ms / 1000, cfg, "scroll")
 
@@ -518,7 +523,8 @@ class MacroEngine:
                 if tag == "ui":
                     delay = ui_delay
                 elif tag == "scroll":
-                    delay = scroll_settle
+                    # 滚动后的等待已经在 scroll 动作里按配置值执行，这里不再重复叠加
+                    continue
                 else:
                     hold_kind = down_stack[-1][0] if down_stack else ""
                     if hold_kind == "mouse":
@@ -546,9 +552,10 @@ class MacroEngine:
                 self.driver.key_up(op.args[0])
                 self._pop_down(down_stack, "key", op.args[0])
             elif kind == "scroll":
-                notches, step_delay = op.args
-                step = scroll_step if scroll_step > 0 else max(0.002, float(step_delay) / speed)
-                self.driver.scroll_wheel(int(notches), step_delay=step)
+                notches, _recorded_step = op.args
+                # 严格按“滚轮每格间隔”设置滚动（0 表示不额外等待），随后严格等待“滚动后”设置
+                self.driver.scroll_wheel(int(notches), step_delay=scroll_step)
+                self._sleep(scroll_settle, cfg)
 
     def _phase_buy(self, cfg: MacroConfig, round_idx: int, buy_target: Optional[int] = None) -> None:
         if cfg.mode in ("full", "queue_test"):
@@ -767,8 +774,10 @@ class MacroEngine:
                     cfg,
                     "物质转化器图标",
                 )
-            else:
+            elif cfg.converter_open_key.strip():
                 self._press_or_hold_key(cfg.converter_open_key, 0.06, cfg, "打开物质转化器")
+            else:
+                self._log("⏭ 打开转化器快捷键留空，不按键（沿用游戏当前界面）")
             self._sleep(self._jitter(cfg.converter_open_delay_sec, cfg), cfg, "ui")
 
         self.stats.phase_text = f"第 {round_idx} 轮：长按确认转化（{cfg.converter_hold_sec:.1f}s）..."

@@ -9,7 +9,7 @@ import sys
 from typing import Any, Dict, List, Tuple
 
 APP_NAME = "马拉松 · 摇篮经验自动转化助手"
-APP_VERSION = "v2.1"
+APP_VERSION = "v2.2"
 APP_AUTHOR = "杜兰达尔"
 
 DISCLAIMER_TEXT = f"""[UESC 马拉松号 · 终端通讯记录 // 接入者：{APP_AUTHOR}]
@@ -67,7 +67,7 @@ class Point:
     def record(cls, x: int, y: int, client: Tuple[int, int, int, int]) -> "Point":
         left, top, w, h = client
         if not (left <= x < left + w and top <= y < top + h):
-            raise ValueError("鼠标不在游戏画面内，请移回游戏再按 F6")
+            raise ValueError("鼠标不在游戏画面内，请移回游戏后再右键标记")
         return cls(x - left, y - top, True, w, h)
 
     def desktop(self, client: Tuple[int, int, int, int]) -> "Point":
@@ -125,9 +125,9 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "scheme_id": "ce_tactical",
         "category_group": "weapon",
         "category_label": "武器分类图标",
-        "category_prompt": "把鼠标移到保险库左侧第2个【剑形武器分类图标】上，按 F6",
+        "category_prompt": "把鼠标移到保险库左侧第2个【剑形武器分类图标】上，右键标记",
         "item_label": "近战战术手枪",
-        "item_prompt": "打开军械库，把鼠标放在【近战战术手枪】小手枪卡片的中心，按 F6",
+        "item_prompt": "打开军械库，把鼠标放在【近战战术手枪】小手枪卡片的中心，右键标记",
         "base_xp_per_item": 100,
         "cost_per_item": 50,
         "cost_unit": "信用点",
@@ -141,9 +141,9 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "scheme_id": "v11_punch",
         "category_group": "weapon",
         "category_label": "武器分类图标",
-        "category_prompt": "把鼠标移到保险库左侧第2个【剑形武器分类图标】上，按 F6",
+        "category_prompt": "把鼠标移到保险库左侧第2个【剑形武器分类图标】上，右键标记",
         "item_label": "V11重拳",
-        "item_prompt": "打开军械库，把鼠标放在【V11重拳】卡片的中心，按 F6",
+        "item_prompt": "打开军械库，把鼠标放在【V11重拳】卡片的中心，右键标记",
         "base_xp_per_item": 100,
         "cost_per_item": 50,
         "cost_unit": "信用点",
@@ -157,9 +157,9 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "scheme_id": "chip_mod",
         "category_group": "chip",
         "category_label": "芯片分类图标",
-        "category_prompt": "把鼠标移到保险库左侧【芯片模组分类图标】上，按 F6",
+        "category_prompt": "把鼠标移到保险库左侧【芯片模组分类图标】上，右键标记",
         "item_label": "标准芯片模组",
-        "item_prompt": "打开军械库，把鼠标放在【标准芯片模组（如最优主导）】卡片的中心，按 F6",
+        "item_prompt": "打开军械库，把鼠标放在【标准芯片模组（如最优主导）】卡片的中心，右键标记",
         "base_xp_per_item": 125,
         "cost_per_item": 1,
         "cost_unit": "不稳定二极管",
@@ -173,9 +173,9 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "scheme_id": "custom",
         "category_group": "custom",
         "category_label": "目标分类图标",
-        "category_prompt": "把鼠标移到保险库左侧对应的【物品分类图标】上，按 F6",
+        "category_prompt": "把鼠标移到保险库左侧对应的【物品分类图标】上，右键标记",
         "item_label": "目标商品",
-        "item_prompt": "打开军械库，把鼠标放在【目标商品】卡片的中心，按 F6",
+        "item_prompt": "打开军械库，把鼠标放在【目标商品】卡片的中心，右键标记",
         "base_xp_per_item": 100,
         "cost_per_item": 50,
         "cost_unit": "信用点",
@@ -583,8 +583,6 @@ class MacroConfig:
         if need_buy:
             if self.mode in ("full", "queue_test") and self.armory_switch_mode == "click" and not self.armory_tab_point.is_valid():
                 errors.append("未设置「军械库标签」坐标")
-            if self.mode in ("full", "queue_test") and self.armory_switch_mode == "key" and not self.armory_switch_key.strip():
-                errors.append("军械库切换方式为按键，但未填写快捷键")
             if not self.armory_item_point.is_valid():
                 errors.append(f"未设置「{item_label}」军械库坐标")
             if self.buy_action_mode in TWO_POINT_MODES and not self.buy_confirm_point.is_valid():
@@ -593,12 +591,8 @@ class MacroConfig:
         if need_convert:
             if self.mode in ("full", "queue_test") and self.vault_switch_mode == "click" and not self.vault_tab_point.is_valid():
                 errors.append("未设置「自定义配装标签」坐标")
-            if self.mode in ("full", "queue_test") and self.vault_switch_mode == "key" and not self.vault_switch_key.strip():
-                errors.append("保险库切换方式为按键，但未填写快捷键")
             if self.mode != "queue_test" and self.vault_category_mode == "click" and not self.vault_category_point.is_valid():
                 errors.append(f"未设置「{cat_label}」坐标")
-            if self.mode != "queue_test" and self.vault_category_mode == "key" and not self.vault_category_key.strip():
-                errors.append("分类切换方式为按键，但未填写快捷键")
 
             if self.vault_scan_mode == "vision":
                 rx, ry, rw, rh = self.get_search_rect()
@@ -615,20 +609,16 @@ class MacroConfig:
             if self.mode == "queue_test":
                 if self.vault_scan_mode != "vision" or not self.vision_grey_rarity_only:
                     errors.append("入队测试需要识图模式和灰装安全锁")
-                if self.armory_switch_mode != "click" or self.vault_switch_mode != "click":
-                    errors.append("请先完成四点引导，使用标签切换")
                 if self.buy_action_mode not in TWO_POINT_MODES:
                     errors.append("请先完成四点引导，使用两点购买")
                 if any(not getattr(self, key).client_width for key, _, _ in get_calibration_steps(self)):
                     errors.append("入队测试需要重新录入窗口点位并框选保险库")
                 if self.needs_vault_drag():
-                    errors.append("按 F5 从「全部」左上方拖至保险库右下角")
+                    errors.append("请用「一键录入全部位置」重新框选保险库（从「全部」左上方拖至保险库右下角）")
                 return errors
 
             if self.converter_open_mode == "click" and not self.converter_icon_point.is_valid():
                 errors.append("未设置「物质转化器」标签坐标")
-            if self.converter_open_mode == "key" and not self.converter_open_key.strip():
-                errors.append("物质转化器打开方式为按键，但未填写快捷键")
             if self.converter_confirm_mode in ("hold_lmb", "smart_confirm") and not self.converter_confirm_point.is_valid():
                 errors.append("未设置绿色「转换物品」按钮坐标")
             if self.converter_exit_mode == "click" and not self.converter_exit_point.is_valid():
@@ -774,12 +764,12 @@ GUIDE_KEYS = ("armory_tab_point", "armory_item_point", "buy_confirm_point", "vau
 def guide_steps(cfg: MacroConfig) -> List[Tuple[str, str, str]]:
     meta = cfg.get_preset_meta()
     label = meta["item_label"]
-    item_prompt = meta.get("item_prompt") or f"打开军械库，把鼠标放在【{label}】卡片的中心，按 F6"
+    item_prompt = meta.get("item_prompt") or f"打开军械库，把鼠标放在【{label}】卡片的中心，右键标记"
     return [
-        ("armory_tab_point", "商店 · 军械库", "移到顶部【军械库】标签，按 F6"),
+        ("armory_tab_point", "商店 · 军械库", "移到顶部【军械库】标签，右键标记"),
         ("armory_item_point", label, item_prompt),
-        ("buy_confirm_point", "购买入库", "右键刚才的商品，移到【购买并放入保险库】，只按 F6"),
-        ("vault_tab_point", "自定义配装", "关闭商品菜单，移到顶部【自定义配装】，按 F6"),
+        ("buy_confirm_point", "购买入库", "打开商品菜单，移到【购买并放入保险库】，右键标记（不要左键点击）"),
+        ("vault_tab_point", "自定义配装", "关闭商品菜单，移到顶部【自定义配装】，右键标记"),
     ]
 
 
@@ -803,10 +793,10 @@ def get_calibration_steps(cfg: MacroConfig) -> List[Tuple[str, str, str]]:
         if cfg.mode == "queue_test":
             return steps
         if cfg.converter_open_mode == "click":
-            steps.append(("converter_icon_point", "物质转化器", "把鼠标移到左上角【物质转换器】标签上，按 F6"))
+            steps.append(("converter_icon_point", "物质转化器", "把鼠标移到左上角【物质转换器】标签上，右键标记"))
         if cfg.converter_confirm_mode in ("hold_lmb", "smart_confirm"):
-            steps.append(("converter_confirm_point", "绿色转换按钮", "把鼠标移到物质转换器底部绿色【转换物品】按钮上，按 F6"))
+            steps.append(("converter_confirm_point", "绿色转换按钮", "把鼠标移到物质转换器底部绿色【转换物品】按钮上，右键标记"))
         if cfg.converter_exit_mode == "click":
-            steps.append(("converter_exit_point", "退出转化器按钮", "把鼠标移到【退出/返回转化器按钮】上，按 F6"))
+            steps.append(("converter_exit_point", "退出转化器按钮", "把鼠标移到【退出/返回转化器按钮】上，右键标记"))
 
     return steps
