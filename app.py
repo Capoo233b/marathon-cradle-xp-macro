@@ -139,11 +139,13 @@ def _flat_button(
 
 
 class GlobalHotkeyMonitor:
-    """轻量全局热键轮询（带独立冷却防抖，防止一次按键连跳多步）。"""
+    """轻量全局热键轮询（支持 "shift+enter" 这类组合键，带独立冷却防抖）。"""
 
     def __init__(self, callbacks: Dict[str, Callable[[], None]], cooldown_sec: float = 0.45) -> None:
         self._callbacks = {k.lower(): fn for k, fn in callbacks.items()}
-        self._vks = {k: VK_MAP[k] for k in self._callbacks}
+        self._vks = {
+            k: tuple(VK_MAP[part.strip()] for part in k.split("+")) for k in self._callbacks
+        }
         self._prev_state = {k: False for k in self._callbacks}
         self._last_fire = {k: 0.0 for k in self._callbacks}
         self._cooldown = cooldown_sec
@@ -159,8 +161,16 @@ class GlobalHotkeyMonitor:
     def _loop(self) -> None:
         while not self._stop.is_set():
             now = time.monotonic()
-            for key, vk in self._vks.items():
-                pressed = is_key_pressed(vk)
+            # 本轮处于按下状态的组合键会“占用”自己的按键，避免同时触发单键回调
+            combo_vks = set()
+            for key, vks in self._vks.items():
+                if len(vks) > 1 and all(is_key_pressed(vk) for vk in vks):
+                    combo_vks.update(vks)
+            for key, vks in self._vks.items():
+                if len(vks) == 1:
+                    pressed = vks[0] not in combo_vks and is_key_pressed(vks[0])
+                else:
+                    pressed = all(is_key_pressed(vk) for vk in vks)
                 if pressed and not self._prev_state[key]:
                     if now - self._last_fire[key] >= self._cooldown:
                         self._last_fire[key] = now
@@ -359,6 +369,14 @@ class ScreenSnipOverlay:
         self.win.destroy()
         self.on_cancel()
 
+    def close(self) -> None:
+        """仅关闭选区窗口，不触发任何回调（用于取消向导）。"""
+        try:
+            if self.win.winfo_exists():
+                self.win.destroy()
+        except Exception:
+            pass
+
 
 class MarathonSimpleApp:
     """极简主界面：选方案 → 点开始 → 自动读容量并询问信用点 → 首轮录制、后续极速回放。"""
@@ -398,6 +416,9 @@ class MarathonSimpleApp:
         self._capacity_cancel = threading.Event()
         self._snip_active: bool = False
         self._snip_token: int = 0
+        self._snip_overlay: Optional["ScreenSnipOverlay"] = None
+        self._rmouse_block_until: float = 0.0
+        self._wizard_armed: bool = False
         self._suppress_trace: bool = False
 
         self._init_vars()
@@ -406,9 +427,10 @@ class MarathonSimpleApp:
 
         self.hotkey_monitor = GlobalHotkeyMonitor(
             {
-                "f5": lambda: self.ui_queue.put(self._on_hotkey_f5),
-                "f6": lambda: self.ui_queue.put(self._on_hotkey_f6),
-                "f7": lambda: self.ui_queue.put(self._start_guide),
+                "rbutton": lambda: self.ui_queue.put(self._on_rmouse_click),
+                "y": lambda: self.ui_queue.put(self._on_hotkey_y),
+                "n": lambda: self.ui_queue.put(self._on_hotkey_n),
+                "f7": lambda: self.ui_queue.put(lambda: self._start_guide(restart=True)),
                 "f8": lambda: self.ui_queue.put(self._on_hotkey_f8),
                 "f9": lambda: self.ui_queue.put(self._on_hotkey_f9),
             },
@@ -550,7 +572,7 @@ class MarathonSimpleApp:
             font=("Microsoft YaHei UI", 8),
         ).pack(fill="x", pady=(self._s(3), self._s(8)))
         _flat_button(
-            c2, "一键录入全部位置（按提示 F6 录点 / F5 拖框）", self._start_guide,
+            c2, "一键录入全部位置（Y 开始 · 右键标记 · 左键拖框）", self._start_guide,
             primary=True, padx=10, pady=9,
         ).pack(fill="x", pady=(0, self._s(6)))
         tools = tk.Frame(c2, bg=CARD)
@@ -594,7 +616,7 @@ class MarathonSimpleApp:
         footer = tk.Frame(outer, bg=PAPER)
         footer.pack(fill="x", pady=(self._s(6), 0))
         tk.Label(
-            footer, text="F5 框选 · F6 录点 · F7 四点引导 · F8 开始/暂停 · F9 急停 · 鼠标甩左上角急停",
+            footer, text="Y 开始录入 · 右键 标记点位 · 左键 拖框 · N 跳过 · F7 重录 · F8 开始/暂停 · F9 急停",
             bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 8),
         ).pack(side="left")
         tk.Label(footer, textvariable=self.var_footer, bg=PAPER, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(
@@ -769,7 +791,7 @@ class MarathonSimpleApp:
         self.var_action_hint.set(
             f"购买：{_rev(BUY_MODE_LABELS).get(cfg.buy_action_mode, cfg.buy_action_mode)} | "
             f"最终确认：{confirm_short} | 回放 {cfg.replay_speed:g}× · 界面切换 {cfg.replay_ui_delay_sec:.2f}s · "
-            f"滚动 {cfg.replay_scroll_settle_sec:.2f}s"
+            f"滚动后 {cfg.replay_scroll_settle_sec:.2f}s / 每格 {cfg.replay_scroll_step_sec:.3f}s"
         )
         if not self.engine.is_running:
             self.btn_start.configure(text="▶ 开始 (F8)")
@@ -934,6 +956,7 @@ class MarathonSimpleApp:
         on_done: Callable[[int, int, int, int, RGBImage, Tuple[int, int, int, int]], None],
         keep_wizard: bool = False,
         square: bool = False,
+        delay: float = 0.8,
     ) -> None:
         if self.engine.is_running or self._snip_active:
             return
@@ -942,17 +965,17 @@ class MarathonSimpleApp:
         self._snip_active = True
         self._snip_token += 1
         token = self._snip_token
-        self._append_log(f"✂ 2 秒后定格屏幕：{banner_text}（请切到游戏并把鼠标移到空白处避免浮窗遮挡）")
+        self._append_log(f"✂ {delay:g} 秒后自动定格屏幕：{banner_text}（请切到游戏对应页面，鼠标移到空白处避免浮窗遮挡）")
         self.hud.show(
-            title=f"✂ 2 秒后定格屏幕：{banner_text}",
-            subtitle="请切到游戏对应保险库分类页面，把鼠标移到空白处避免弹出介绍框",
+            title=f"✂ {delay:g} 秒后定格屏幕：{banner_text}",
+            subtitle="不用按键，定格后直接按住左键拖框；右键可取消，再点右键重新定格",
             bg="#0f172a",
             accent="#22c55e",
         )
         _beep(880, 75)
 
         def _capture_and_open() -> None:
-            time.sleep(2.0)
+            time.sleep(max(0.1, delay))
             if token != self._snip_token or not self._snip_active:
                 return
             self.ui_queue.put(lambda: self._open_snip_overlay(banner_text, on_done, square))
@@ -992,6 +1015,7 @@ class MarathonSimpleApp:
             if not self._snip_active:
                 return
             self._snip_active = False
+            self._snip_overlay = None
             try:
                 Point.record(rx, ry, client)
                 Point.record(rx + rw - 1, ry + rh - 1, client)
@@ -1002,11 +1026,17 @@ class MarathonSimpleApp:
 
         def _handle_cancel() -> None:
             self._snip_active = False
-            self._append_log("⏹ 已取消拖框选区")
+            self._snip_overlay = None
+            # 右键取消时全局右键监听可能刚好滞后触发，短暂屏蔽避免立刻又定格
+            self._rmouse_block_until = time.monotonic() + 0.6
+            self._wizard_armed = False
+            self._append_log("⏹ 已取消拖框选区，按 Y 可重新开始录入")
             if 0 <= getattr(self, "_wizard_idx", -1) < len(getattr(self, "_wizard_steps", [])):
                 self._show_wizard_hud()
 
-        ScreenSnipOverlay(self.root, full_img, banner_text, _handle_selected, _handle_cancel, square=square)
+        self._snip_overlay = ScreenSnipOverlay(
+            self.root, full_img, banner_text, _handle_selected, _handle_cancel, square=square
+        )
 
     def _import_template_file(self) -> None:
         item_label = self.config.get_preset_meta()["item_label"]
@@ -1035,7 +1065,7 @@ class MarathonSimpleApp:
     def _build_wizard_steps(self, cfg: MacroConfig) -> List[Tuple[str, str, str, str]]:
         """生成统一录入步骤：[(kind, key, label, prompt), ...]。
 
-        kind = "point"（F6 录鼠标位置）或 "vault_area" / "sample" / "credit_area"（F5 拖框）。
+        kind = "point"（右键标记鼠标位置）或 "vault_area" / "sample" / "credit_area"（自动定格后左键拖框）。
         顺序：军械库购买四点 → 保险库识图区 → 目标样本 → 余额识别区 → 分类/转化器点位。
         """
         meta = cfg.get_preset_meta()
@@ -1053,18 +1083,30 @@ class MarathonSimpleApp:
             ))
             region_steps.append((
                 "sample", "template", f"目标样本 · {meta['item_label']}",
-                "从仓库里选一把小手枪，按 F5 拖框框住整张卡片（1:1 正方形，含左上角品质角标），用于后续识别",
+                "从仓库里选一把小手枪，左键拖框框住整张卡片（1:1 正方形，含左上角品质角标），用于后续识别",
             ))
         if cfg.mode == "full":
             region_steps.append((
                 "credit_area", "credit_ocr", "余额识别区",
-                "按 F5 拖框框住左上角信用点数字（如 126,527，四周留一点边距）",
+                "左键拖框框住左上角信用点数字（如 126,527，四周留一点边距）",
             ))
         return buy_steps + region_steps + rest_steps
 
-    def _start_guide(self) -> None:
-        """一键录入：所有需要录入的点位与拖框区域串成一套流程。"""
-        if not self.config.disclaimer_accepted or self.engine.is_running or self._snip_active:
+    def _start_guide(self, restart: bool = False) -> None:
+        """一键录入：所有需要录入的点位与拖框区域串成一套流程。
+
+        向导进行中再次点击主界面按钮 = 取消录入；F7 传 restart=True 从头重来。
+        每一步先按「Y」开始录入：
+          · 点位步骤 → 右键 标记当前鼠标位置；
+          · 拖框步骤 → 自动定格屏幕后直接按住左键拖框；
+        已经录入过的步骤可按「N」跳过。
+        """
+        if self.engine.is_running:
+            return
+        if self._wizard_idx >= 0 and not restart:
+            self._cancel_guide("⏹ 已取消一键录入")
+            return
+        if not self.config.disclaimer_accepted or self._snip_active:
             return
         self._cancel_calibration()
         cfg = self._collect_config()
@@ -1075,26 +1117,56 @@ class MarathonSimpleApp:
         self._wizard_steps = steps
         self._wizard_idx = 0
         self._wizard_client_size = None
+        self._wizard_armed = False
         self._show_wizard_hud()
         self._append_log(
-            f"🧭 开始一键录入（共 {len(steps)} 步）：按浮层提示，点位按 F6，拖框按 F5，F9 取消。"
+            f"🧭 开始一键录入（共 {len(steps)} 步）：按浮层提示，按 Y 开始录入当前步骤"
+            "（点位右键标记 / 区域左键拖框），按 N 跳过已录入。"
         )
         _beep(880, 75)
 
-    def _show_wizard_hud(self) -> None:
+    def _abort_wizard_snip(self) -> None:
+        overlay = getattr(self, "_snip_overlay", None)
+        self._snip_overlay = None
+        if overlay is not None:
+            try:
+                overlay.close()
+            except Exception:
+                pass
+        if getattr(self, "_snip_active", False):
+            self._snip_active = False
+            self._snip_token = getattr(self, "_snip_token", 0) + 1
+
+    def _cancel_guide(self, message: str = "⏹ 已取消一键录入") -> None:
+        self._abort_wizard_snip()
+        self._wizard_armed = False
+        self._cancel_calibration()
+        self._append_log(message)
+        _beep(420, 80)
+
+    def _show_wizard_hud(self, log_step: bool = True) -> None:
         if 0 <= self._wizard_idx < len(self._wizard_steps):
             kind, _key, label, prompt = self._wizard_steps[self._wizard_idx]
             total = len(self._wizard_steps)
-            action = "录点" if kind == "point" else "拖框"
+            armed = bool(getattr(self, "_wizard_armed", False))
+            action = "右键标记" if kind == "point" else "左键拖框"
             step = f"录入 {self._wizard_idx + 1}/{total} · {action}：{prompt}"
             self.var_action_hint.set(step)
             self.var_run_status.set(f"等待录入 ({self._wizard_idx + 1}/{total})：【{label}】")
-            self._append_log(step)
-            subtitle = (
-                "F6 记录当前鼠标位置   ·   F7 从头开始   ·   F9 取消   |   录点不会购买"
-                if kind == "point"
-                else "按 F5 定格屏幕并拖框（右键/Esc 取消）   ·   F7 从头开始   ·   F9 取消"
-            )
+            if log_step:
+                self._append_log(step)
+            if kind == "point":
+                subtitle = (
+                    "已开始录入：右键 标记当前鼠标位置   ·   N 跳过   ·   F7 从头开始"
+                    if armed
+                    else "按 Y 开始录入   ·   N 跳过已录入   ·   F7 从头开始"
+                )
+            else:
+                subtitle = (
+                    "已开始录入：按住左键拖框（右键/Esc 取消）   ·   F7 从头开始"
+                    if armed
+                    else "按 Y 开始录入（自动定格屏幕后直接左键拖框）   ·   N 跳过已录入   ·   F7 从头开始"
+                )
             self.hud.show(
                 title=step,
                 subtitle=subtitle,
@@ -1107,11 +1179,13 @@ class MarathonSimpleApp:
             self._wizard_steps = []
             self._wizard_idx = -1
             self._wizard_client_size = None
+            self._wizard_armed = False
             self.hud.hide()
             self.var_run_status.set("待机中")
             self._refresh_calib_summary()
 
     def _advance_wizard(self) -> None:
+        self._wizard_armed = False
         self._wizard_idx += 1
         self._refresh_calib_summary()
         if self._wizard_idx >= len(self._wizard_steps):
@@ -1129,29 +1203,96 @@ class MarathonSimpleApp:
         self._show_wizard_hud()
 
     def _wizard_retry_current(self, message: str) -> None:
+        self._wizard_armed = False
         self._append_log(f"⚠ {message}")
-        self.hud.show("⚠ " + message, "当前步骤未保存，请重新操作 · F9 取消", bg="#78350f", accent="#facc15")
+        self.hud.show("⚠ " + message, "当前步骤未保存，按 Y 重新开始录入 · 按 N 跳过", bg="#78350f", accent="#facc15")
         _beep(340, 90)
         self.root.after(1800, self._reshow_wizard_if_active)
 
     def _reshow_wizard_if_active(self) -> None:
         if 0 <= self._wizard_idx < len(self._wizard_steps) and not self._snip_active:
-            self._show_wizard_hud()
+            self._show_wizard_hud(log_step=False)
 
-    def _on_hotkey_f5(self) -> None:
+    def _on_hotkey_y(self) -> None:
+        """Y：开始录入当前步骤（点位 → 右键标记；区域 → 定格后左键拖框）。"""
         if self.engine.is_running or self._snip_active:
             return
+        if self._credits_dialog_open or self._capacity_reading:
+            return
         if not (0 <= self._wizard_idx < len(self._wizard_steps)):
-            self._append_log("请先按 F7 或点「一键录入全部位置」开始向导，再按 F5 拖框")
             return
-        kind, _key, _label, prompt = self._wizard_steps[self._wizard_idx]
-        if kind == "point":
-            self._append_log("当前步骤是鼠标录点，请按 F6")
-            self.hud.show("当前步骤请按 F6 录点", prompt[:64], bg="#78350f", accent="#facc15")
+        kind, _key, label, _prompt = self._wizard_steps[self._wizard_idx]
+        if getattr(self, "_wizard_armed", False):
+            if kind == "point":
+                self.hud.show(
+                    "已开始录入：右键 标记当前鼠标位置",
+                    "N 跳过已录入   ·   F7 从头开始",
+                    bg="#0f172a",
+                    accent="#38bdf8",
+                )
+            return
+        self._wizard_armed = True
+        self._append_log(
+            f"▶ 开始录入【{label}】："
+            + ("右键 标记当前鼠标位置" if kind == "point" else "画面定格后直接按住左键拖框")
+        )
+        _beep(920, 70)
+        self._show_wizard_hud(log_step=False)
+        if kind != "point":
+            self._wizard_start_region_snip(kind)
+
+    def _on_hotkey_n(self) -> None:
+        """N：跳过当前步骤（仅当该位置/区域已经录入过）。"""
+        if self.engine.is_running:
+            return
+        if self._credits_dialog_open or self._capacity_reading:
+            return
+        if not (0 <= self._wizard_idx < len(self._wizard_steps)):
+            return
+        kind, key, label, prompt = self._wizard_steps[self._wizard_idx]
+        if not self._wizard_step_recorded(kind, key):
+            self._append_log(f"⏭ 【{label}】尚未录入，不能跳过")
+            self.hud.show(f"【{label}】尚未录入，无法跳过", prompt[:64], bg="#78350f", accent="#facc15")
             _beep(340, 90)
-            self.root.after(1800, self._reshow_wizard_if_active)
+            self.root.after(1600, self._reshow_wizard_if_active)
             return
-        self._wizard_start_region_snip(kind)
+        self._abort_wizard_snip()
+        self._append_log(f"⏭ 已录入，按 N 跳过【{label}】")
+        _beep(880, 70)
+        self._advance_wizard()
+
+    def _on_rmouse_click(self) -> None:
+        """右键：仅在已按 Y 开始录入的点位步骤中标记当前鼠标位置。"""
+        if self.engine.is_running or not self.config.disclaimer_accepted:
+            return
+        if self._snip_active or self._credits_dialog_open or self._capacity_reading:
+            return
+        if time.monotonic() < self._rmouse_block_until:
+            return
+        if not (0 <= self._wizard_idx < len(self._wizard_steps)):
+            return
+        if not getattr(self, "_wizard_armed", False):
+            return
+        kind, _key, _label, _prompt = self._wizard_steps[self._wizard_idx]
+        if kind != "point":
+            return
+        self._record_wizard_point()
+
+    def _wizard_step_recorded(self, kind: str, key: str) -> bool:
+        try:
+            cfg = self._collect_config()
+        except Exception:
+            return False
+        if kind == "point":
+            pt = getattr(cfg, key, None)
+            return bool(pt is not None and pt.is_valid())
+        if kind == "vault_area":
+            return not cfg.needs_vault_drag()
+        if kind == "credit_area":
+            return cfg.credit_ocr_top_left.is_valid() and cfg.credit_ocr_bottom_right.is_valid()
+        if kind == "sample":
+            return cfg.resolve_template_path(APP_DIR).exists()
+        return False
 
     def _wizard_start_region_snip(self, kind: str) -> None:
         item_label = self.config.get_preset_meta()["item_label"]
@@ -1233,21 +1374,18 @@ class MarathonSimpleApp:
                 "框选左上角信用点余额数字区域（如 126,527，四周留一点边距）", _done, keep_wizard=True
             )
 
-    def _on_hotkey_f6(self) -> None:
+    def _record_wizard_point(self) -> None:
+        """点位步骤：右键标记当前鼠标位置并保存。"""
         if not (0 <= self._wizard_idx < len(self._wizard_steps)):
             return
-        kind, key, label, prompt = self._wizard_steps[self._wizard_idx]
+        kind, key, label, _prompt = self._wizard_steps[self._wizard_idx]
         if kind != "point":
-            self._append_log("当前步骤需要按 F5 拖框选择")
-            self.hud.show("当前步骤请按 F5 拖框", prompt[:64], bg="#78350f", accent="#facc15")
-            _beep(340, 90)
-            self.root.after(1800, self._reshow_wizard_if_active)
             return
         try:
             client = get_game_client(self.var_window_kw.get().strip() or "Marathon")
             pt = Point.record(*get_cursor_pos(), client)
             if self._wizard_client_size is not None and tuple(client[2:]) != self._wizard_client_size:
-                raise ValueError("窗口尺寸已改变，按 F9 取消后重新录入")
+                raise ValueError("窗口尺寸已改变，请点主界面按钮取消后重新录入")
             cfg = self._collect_config()
             setattr(cfg, key, pt)
             if key == "buy_confirm_point":
@@ -1258,8 +1396,9 @@ class MarathonSimpleApp:
             self._refresh_calib_summary()
         except (OSError, ValueError, tk.TclError) as exc:
             self._append_log(f"录点未成功：{exc}")
-            self.hud.show(str(exc), f"当前步骤：{label} · F6 重试 · F9 取消", bg="#78350f", accent="#facc15")
+            self.hud.show(str(exc), f"当前步骤：{label} · 右键重试", bg="#78350f", accent="#facc15")
             _beep(340, 90)
+            self.root.after(1800, self._reshow_wizard_if_active)
             return
         self._append_log(f"【{label}】窗口内 ({pt.x}, {pt.y}) · {client[2]}×{client[3]}")
         self._advance_wizard()
@@ -1308,7 +1447,7 @@ class MarathonSimpleApp:
                 if rw < tpl.width or rh < tpl.height:
                     self.ui_queue.put(
                         lambda: self._append_log(
-                            f"❌ 识图区 ({rw}×{rh}) 比样本 ({tpl.width}×{tpl.height}) 小，请重新框选保险库 (F5)。"
+                            f"❌ 识图区 ({rw}×{rh}) 比样本 ({tpl.width}×{tpl.height}) 小，请重新「一键录入全部位置」框选保险库。"
                         )
                     )
                     self.root.after(100, self._hide_hud_if_idle)
@@ -1421,7 +1560,7 @@ class MarathonSimpleApp:
         if not can_cap and cfg.mode in ("full", "queue_test"):
             messagebox.showinfo(
                 "先框选保险库",
-                "请先点「框选保险库 F5」框出保险库区域。\n之后每次开始都会自动读取右上角容量数字。",
+                "请先点「一键录入全部位置」框出保险库区域。\n之后每次开始都会自动读取右上角容量数字。",
             )
             return
         self._read_start_data(cfg, can_cap=can_cap)
@@ -1845,11 +1984,7 @@ class MarathonSimpleApp:
             _beep(420, 80)
             return
         if self._wizard_idx >= 0 or getattr(self, "_snip_active", False):
-            if getattr(self, "_snip_active", False):
-                self._snip_active = False
-                self._snip_token = getattr(self, "_snip_token", 0) + 1
-            self._cancel_calibration()
-            _beep(420, 80)
+            self._cancel_guide("⏹ 已取消一键录入")
             return
         if self.engine.is_running:
             self.engine.stop("按下 F9 紧急停止")
@@ -1945,7 +2080,7 @@ class MarathonSimpleApp:
         f1 = section(left, "1. 军械库购买")
         row(f1, 0, "切到军械库", lambda h: (
             ttk.Combobox(h, textvariable=v_armory_sw, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
-            lbl(h, " 快捷键").pack(side="left"),
+            lbl(h, " 快捷键(可留空)").pack(side="left"),
             ttk.Entry(h, textvariable=v_armory_key, width=5).pack(side="left", padx=4),
         ))
         row(f1, 1, "如何买下商品", lambda h: ttk.Combobox(
@@ -1965,12 +2100,12 @@ class MarathonSimpleApp:
         f2 = section(left, "2. 保险库与识图")
         row(f2, 0, "切到保险库", lambda h: (
             ttk.Combobox(h, textvariable=v_vault_sw, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
-            lbl(h, " 快捷键").pack(side="left"),
+            lbl(h, " 快捷键(可留空)").pack(side="left"),
             ttk.Entry(h, textvariable=v_vault_key, width=5).pack(side="left", padx=4),
         ))
         row(f2, 1, "切物品分类", lambda h: (
             ttk.Combobox(h, textvariable=v_cat_mode, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
-            lbl(h, " 快捷键").pack(side="left"),
+            lbl(h, " 快捷键(可留空)").pack(side="left"),
             ttk.Entry(h, textvariable=v_cat_key, width=5).pack(side="left", padx=4),
         ))
         row(f2, 2, "识图与上限", lambda h: (
@@ -1983,7 +2118,7 @@ class MarathonSimpleApp:
         row(f2, 3, "滚动参数", lambda h: (
             lbl(h, "每次格").pack(side="left"),
             ttk.Spinbox(h, from_=1, to=20, textvariable=v_notches, width=3).pack(side="left", padx=(2, 8)),
-            lbl(h, "等待ms").pack(side="left"),
+            lbl(h, "首轮等待ms").pack(side="left"),
             ttk.Spinbox(h, from_=50, to=5000, increment=50, textvariable=v_settle, width=5).pack(side="left", padx=(2, 8)),
             lbl(h, "上限").pack(side="left"),
             ttk.Spinbox(h, from_=0, to=1000, textvariable=v_limit, width=4).pack(side="left", padx=2),
@@ -2003,7 +2138,7 @@ class MarathonSimpleApp:
         ))
         row(f3, 1, "打开转化器", lambda h: (
             ttk.Combobox(h, textvariable=v_open_conv, values=list(OPEN_CONV_LABELS), state="readonly", width=22).pack(side="left"),
-            lbl(h, " 按键").pack(side="left"),
+            lbl(h, " 按键(可留空)").pack(side="left"),
             ttk.Entry(h, textvariable=v_open_key, width=4).pack(side="left", padx=3),
         ))
         row(f3, 2, "最终确认方式", lambda h: ttk.Combobox(
@@ -2035,7 +2170,7 @@ class MarathonSimpleApp:
             ttk.Spinbox(h, from_=0.0, to=3.0, increment=0.02, textvariable=v_replay_scroll_settle, width=5).pack(side="left"),
             lbl(h, " s  每格 ").pack(side="left"),
             ttk.Spinbox(h, from_=0.0, to=0.2, increment=0.002, textvariable=v_replay_scroll_step, width=5).pack(side="left"),
-            lbl(h, " s（回放滚动时等待列表停稳）").pack(side="left"),
+            lbl(h, " s（每格=首轮+回放共用；滚动后=回放等待）").pack(side="left"),
         ))
         row(f4, 3, "保留信用点", lambda h: (
             ttk.Spinbox(h, from_=0, to=10000000, increment=1000, textvariable=v_credit_reserve, width=8).pack(side="left"),
@@ -2067,7 +2202,7 @@ class MarathonSimpleApp:
         f5_bar = tk.Frame(f5, bg=CARD)
         f5_bar.pack(fill="x")
         _flat_button(
-            f5_bar, "打开一键录入向导（按提示 F6 录点 / F5 拖框）", _repoint_all, primary=True, padx=10, pady=8
+            f5_bar, "打开一键录入向导（Y 开始 · 右键标记 · 左键拖框）", _repoint_all, primary=True, padx=10, pady=8
         ).pack(side="left", fill="x", expand=True, padx=(0, self._s(6)))
         _flat_button(f5_bar, "查看使用教程", _tutorial_from_adv, padx=12, pady=8).pack(side="left")
 
@@ -2123,7 +2258,7 @@ class MarathonSimpleApp:
             c.vault_switch_mode = SWITCH_MODE_LABELS[v_vault_sw.get()]
             c.vault_switch_key = v_vault_key.get().strip()
             c.vault_category_mode = SWITCH_MODE_LABELS[v_cat_mode.get()]
-            c.vault_category_key = v_cat_key.get().strip() or "s"
+            c.vault_category_key = v_cat_key.get().strip()
             c.vault_scan_mode = "vision"
             c.vision_threshold = max(0.65, min(0.97, thresh / 100.0))
             c.vision_grey_rarity_only = bool(v_grey.get())
@@ -2135,7 +2270,7 @@ class MarathonSimpleApp:
             c.vault_reserve_slots = reserve
             c.queue_item_key = v_queue_key.get().strip() or "c"
             c.converter_open_mode = OPEN_CONV_LABELS[v_open_conv.get()]
-            c.converter_open_key = v_open_key.get().strip() or "d"
+            c.converter_open_key = v_open_key.get().strip()
             c.converter_confirm_mode = CONFIRM_CONV_LABELS[v_confirm_mode.get()]
             c.converter_confirm_key = v_confirm_key.get().strip() or "c"
             c.converter_hold_sec = hold
