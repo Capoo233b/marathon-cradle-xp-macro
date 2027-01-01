@@ -9,7 +9,7 @@ import sys
 from typing import Any, Dict, List, Tuple
 
 APP_NAME = "马拉松 · 摇篮经验自动转化助手"
-APP_VERSION = "v2.2"
+APP_VERSION = "v2.3"
 APP_AUTHOR = "杜兰达尔"
 
 DISCLAIMER_TEXT = f"""[UESC 马拉松号 · 终端通讯记录 // 接入者：{APP_AUTHOR}]
@@ -200,7 +200,7 @@ class MacroConfig:
     disclaimer_accepted: bool = False
     tutorial_seen: bool = False
 
-    # 运行模式: "queue_test" | "full" | "buy_only" | "convert_only"
+    # 运行模式: "queue_test"（测试：与完整流程一致，固定 1 轮 25 件） | "full" | "buy_only" | "convert_only"
     mode: str = "full"
     preset_name: str = "近战战术手枪 / CE Tactical (50 信用点 → 100 经验)"
     rounds: int = 5
@@ -238,9 +238,9 @@ class MacroConfig:
     traxus_bonus_pct: int = 0  # 0 / 20 (Capstone 3) / 50 (Capstone 3+5)
 
     # ---------- 军械库购买配置 ----------
-    armory_switch_mode: str = "click"
-    armory_tab_point: Point = field(default_factory=lambda: Point(0, 0))
-    armory_switch_key: str = ""
+    armory_switch_mode: str = "key"  # 固定用快捷键切换（保留字段兼容旧配置）
+    armory_tab_point: Point = field(default_factory=lambda: Point(0, 0))  # 旧版点击点位，已不再录入
+    armory_switch_key: str = "e"
     armory_item_point: Point = field(default_factory=lambda: Point(0, 0))
 
     buy_action_mode: str = "ctrl_hold_item"
@@ -251,18 +251,19 @@ class MacroConfig:
     buy_menu_delay_sec: float = 0.24
 
     # ---------- 保险库切换与分类 ----------
-    vault_switch_mode: str = "click"
-    vault_tab_point: Point = field(default_factory=lambda: Point(0, 0))
-    vault_switch_key: str = ""
+    vault_switch_mode: str = "key"  # 固定用快捷键切换（保留字段兼容旧配置）
+    vault_tab_point: Point = field(default_factory=lambda: Point(0, 0))  # 旧版点击点位，已不再录入
+    vault_switch_key: str = "q"
 
-    vault_category_mode: str = "click"
-    vault_category_point: Point = field(default_factory=lambda: Point(0, 0))
+    vault_category_mode: str = "key"  # 固定用快捷键切换（保留字段兼容旧配置）
+    vault_category_point: Point = field(default_factory=lambda: Point(0, 0))  # 旧版点击点位，已不再录入
     vault_category_key: str = "s"
 
     # ---------- 仓库物品识别 ----------
     vault_scan_mode: str = "vision"
     vault_search_top_left: Point = field(default_factory=lambda: Point(0, 0))
     vault_search_bottom_right: Point = field(default_factory=lambda: Point(0, 0))
+    vault_scroll_point: Point = field(default_factory=lambda: Point(0, 0))  # 录入的滚动条位置（滚动时鼠标停在这里）
     template_path: str = "target_template.ppm"
     vision_threshold: float = 0.82
     vision_grey_rarity_only: bool = True
@@ -399,7 +400,8 @@ class MacroConfig:
 
     def effective_items_per_round(self) -> int:
         if self.mode == "queue_test":
-            return min(10, int(self.items_per_round), self.compute_max_buy_count())
+            # 测试模式固定 25 件（受仓库空位与单轮封顶限制），流程与完整模式完全一致
+            return min(25, self.compute_max_buy_count())
         if self.auto_calc_max_buy:
             calc = self.compute_max_buy_count()
             if calc > 0:
@@ -419,9 +421,7 @@ class MacroConfig:
         if max_items <= 0:
             return 0, [], 0
         if self.mode == "queue_test":
-            cap = min(10, max_items)
-            if credits and int(credits) > 0:
-                cap = min(cap, int(credits) // cost)
+            cap = min(25, max_items)
             if cap <= 0:
                 return 0, [], 0
             return cap * cost, [cap], cap
@@ -553,6 +553,12 @@ class MacroConfig:
             return x + round(665 * scale), y + round(102 * scale)
         return x + round(w * 0.95), y + round(h * 0.135)
 
+    def scroll_point(self) -> Tuple[int, int]:
+        """滚动时鼠标停靠点：优先用录入的滚动条坐标（跨分辨率可用），未录入时回退到自动估算。"""
+        if self.vault_scroll_point.is_valid():
+            return self.vault_scroll_point.x, self.vault_scroll_point.y
+        return self.vision_park_point()
+
     def get_vault_targets(self) -> List[Tuple[int, int]]:
         max_items = self.items_per_round if self.limit_scan_to_items_per_round else 0
         if self.vault_scan_mode == "custom_points":
@@ -563,7 +569,6 @@ class MacroConfig:
     def validate(self, base_dir: Path | None = None) -> List[str]:
         errors: List[str] = []
         meta = self.get_preset_meta()
-        cat_label = meta.get("category_label", "分类图标")
         item_label = meta.get("item_label", "目标商品")
 
         if not (1 <= self.scroll_notches <= 20 and 50 <= self.scroll_settle_ms <= 5000
@@ -581,19 +586,12 @@ class MacroConfig:
         need_convert = self.mode in ("full", "queue_test", "convert_only")
 
         if need_buy:
-            if self.mode in ("full", "queue_test") and self.armory_switch_mode == "click" and not self.armory_tab_point.is_valid():
-                errors.append("未设置「军械库标签」坐标")
             if not self.armory_item_point.is_valid():
                 errors.append(f"未设置「{item_label}」军械库坐标")
             if self.buy_action_mode in TWO_POINT_MODES and not self.buy_confirm_point.is_valid():
                 errors.append("购买方式为「先选商品再点购买按钮」，但未设置购买按钮坐标")
 
         if need_convert:
-            if self.mode in ("full", "queue_test") and self.vault_switch_mode == "click" and not self.vault_tab_point.is_valid():
-                errors.append("未设置「自定义配装标签」坐标")
-            if self.mode != "queue_test" and self.vault_category_mode == "click" and not self.vault_category_point.is_valid():
-                errors.append(f"未设置「{cat_label}」坐标")
-
             if self.vault_scan_mode == "vision":
                 rx, ry, rw, rh = self.get_search_rect()
                 if rw < 40 or rh < 40:
@@ -601,21 +599,12 @@ class MacroConfig:
                 tpl_file = self.resolve_template_path(base_dir)
                 if not tpl_file.exists():
                     errors.append(f"尚未截取「{item_label}」样本图（请点「✂ 拖框截目标样本」）")
+                if self.mode in ("full", "queue_test", "convert_only") and not self.vault_scroll_point.is_valid():
+                    errors.append("未设置「滚动条」坐标（一键录入时把鼠标移到保险库右侧滚动条上右键标记）")
             else:
                 targets = self.get_vault_targets()
                 if not targets:
                     errors.append("仓库网格/自定义点位为空")
-
-            if self.mode == "queue_test":
-                if self.vault_scan_mode != "vision" or not self.vision_grey_rarity_only:
-                    errors.append("入队测试需要识图模式和灰装安全锁")
-                if self.buy_action_mode not in TWO_POINT_MODES:
-                    errors.append("请先完成四点引导，使用两点购买")
-                if any(not getattr(self, key).client_width for key, _, _ in get_calibration_steps(self)):
-                    errors.append("入队测试需要重新录入窗口点位并框选保险库")
-                if self.needs_vault_drag():
-                    errors.append("请用「一键录入全部位置」重新框选保险库（从「全部」左上方拖至保险库右下角）")
-                return errors
 
             if self.converter_open_mode == "click" and not self.converter_icon_point.is_valid():
                 errors.append("未设置「物质转化器」标签坐标")
@@ -667,6 +656,7 @@ class MacroConfig:
             "vault_category_point",
             "vault_search_top_left",
             "vault_search_bottom_right",
+            "vault_scroll_point",
             "vault_cap_top_left",
             "vault_cap_bottom_right",
             "credit_ocr_top_left",
@@ -699,6 +689,17 @@ class MacroConfig:
                 cfg.scheme_profiles = dict(value)
             else:
                 setattr(cfg, key, value)
+
+        # 军械库 / 保险库 / 物品分类统一改用快捷键切换；旧版点击配置自动迁移为默认快捷键 E / Q / S
+        for mode_field, key_field, default_key in (
+            ("armory_switch_mode", "armory_switch_key", "e"),
+            ("vault_switch_mode", "vault_switch_key", "q"),
+            ("vault_category_mode", "vault_category_key", "s"),
+        ):
+            if getattr(cfg, mode_field) != "key":
+                setattr(cfg, mode_field, "key")
+                if not str(getattr(cfg, key_field) or "").strip():
+                    setattr(cfg, key_field, default_key)
 
         if cfg.preset_name in _LEGACY_PRESET_MAP:
             cfg.preset_name = _LEGACY_PRESET_MAP[cfg.preset_name]
@@ -758,7 +759,7 @@ SPEED_PROFILES: Dict[str, Dict[str, float]] = {
 
 
 TWO_POINT_MODES = ("click_item_then_confirm", "menu_then_buy")
-GUIDE_KEYS = ("armory_tab_point", "armory_item_point", "buy_confirm_point", "vault_tab_point")
+GUIDE_KEYS = ("armory_item_point", "buy_confirm_point")
 
 
 def guide_steps(cfg: MacroConfig) -> List[Tuple[str, str, str]]:
@@ -766,32 +767,30 @@ def guide_steps(cfg: MacroConfig) -> List[Tuple[str, str, str]]:
     label = meta["item_label"]
     item_prompt = meta.get("item_prompt") or f"打开军械库，把鼠标放在【{label}】卡片的中心，右键标记"
     return [
-        ("armory_tab_point", "商店 · 军械库", "移到顶部【军械库】标签，右键标记"),
         ("armory_item_point", label, item_prompt),
         ("buy_confirm_point", "购买入库", "打开商品菜单，移到【购买并放入保险库】，右键标记（不要左键点击）"),
-        ("vault_tab_point", "自定义配装", "关闭商品菜单，移到顶部【自定义配装】，右键标记"),
     ]
 
 
 def get_calibration_steps(cfg: MacroConfig) -> List[Tuple[str, str, str]]:
-    """根据当前方案和模式生成校准步骤。"""
+    """根据当前方案和模式生成校准步骤。
+
+    军械库 / 保险库 / 物品分类的界面切换统一用快捷键（默认 E / Q / S），不再录入点击点位。
+    """
     meta = cfg.get_preset_meta()
     steps: List[Tuple[str, str, str]] = []
-    shop, item, buy, loadout = guide_steps(cfg)
+    item, buy = guide_steps(cfg)
     if cfg.mode in ("full", "queue_test", "buy_only"):
-        if cfg.mode != "buy_only" and cfg.armory_switch_mode == "click":
-            steps.append(shop)
         steps.append(item)
         if cfg.buy_action_mode in TWO_POINT_MODES:
             steps.append(buy)
 
     if cfg.mode in ("full", "queue_test", "convert_only"):
-        if cfg.mode != "convert_only" and cfg.vault_switch_mode == "click":
-            steps.append(loadout)
-        if cfg.mode != "queue_test" and cfg.vault_category_mode == "click":
-            steps.append(("vault_category_point", meta["category_label"], meta["category_prompt"]))
-        if cfg.mode == "queue_test":
-            return steps
+        if cfg.vault_scan_mode == "vision":
+            steps.append((
+                "vault_scroll_point", "滚动条",
+                "把鼠标移到保险库右侧的滚动条上（滚动时鼠标会停在这里），右键标记",
+            ))
         if cfg.converter_open_mode == "click":
             steps.append(("converter_icon_point", "物质转化器", "把鼠标移到左上角【物质转换器】标签上，右键标记"))
         if cfg.converter_confirm_mode in ("hold_lmb", "smart_confirm"):

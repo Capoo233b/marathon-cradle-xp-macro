@@ -347,7 +347,7 @@ class MacroEngine:
             )
             total_rounds = len(targets)
             mode_label = {
-                "queue_test": "仅入队测试（不会转化）",
+                "queue_test": "测试（25 件 · 完整流程，不转化）",
                 "full": "完整循环（军械库购买 → 武器分类识图转化）",
                 "buy_only": "仅军械库批量购买",
                 "convert_only": "仅保险库武器分类识图转化",
@@ -384,11 +384,6 @@ class MacroEngine:
             if cfg.uses_client_points():
                 self._client = self.driver.get_game_client(cfg.window_title_keyword)
                 cfg = cfg.for_window(self._client)
-            if cfg.mode == "queue_test":
-                self.stats.current_round = 1
-                self._queue_test(cfg, targets[0])
-                return
-
             recorded_macro: Optional[RoundMacro] = None
             for r in range(1, total_rounds + 1):
                 self._check_safety(cfg)
@@ -407,10 +402,16 @@ class MacroEngine:
                 else:
                     self._run_round(cfg, r, target)
 
-            self.stats.phase_text = (
-                f"全部完成！共购买 {self.stats.bought_count} 件，转化 {self.stats.converted_count} 件"
-                f"（预计 +{self.stats.estimated_xp:,} 摇篮经验）"
-            )
+            if cfg.mode == "queue_test":
+                self.stats.phase_text = (
+                    f"测试完成！共购买 {self.stats.bought_count} 件（流程与完整模式一致，不转化）"
+                    "，请核对游戏内物质转换器"
+                )
+            else:
+                self.stats.phase_text = (
+                    f"全部完成！共购买 {self.stats.bought_count} 件，转化 {self.stats.converted_count} 件"
+                    f"（预计 +{self.stats.estimated_xp:,} 摇篮经验）"
+                )
             self._log(f"🎉 {self.stats.phase_text}")
         except _StopRequested:
             self.stats.phase_text = "已安全停止"
@@ -424,9 +425,9 @@ class MacroEngine:
             self._emit_stats()
 
     def _run_round(self, cfg: MacroConfig, round_idx: int, target: int) -> None:
-        if cfg.mode in ("full", "buy_only"):
+        if cfg.mode in ("full", "queue_test", "buy_only"):
             self._phase_buy(cfg, round_idx, target)
-        if cfg.mode in ("full", "convert_only"):
+        if cfg.mode in ("full", "queue_test", "convert_only"):
             self._phase_convert(cfg, round_idx, target)
 
     def _rec_begin(self, kind: str) -> None:
@@ -680,43 +681,7 @@ class MacroEngine:
                 self._press_or_hold_key(cfg.vault_switch_key, 0.06, cfg, "保险库快捷键")
                 self._sleep(self._jitter(cfg.ui_switch_delay_sec, cfg), cfg, "ui")
 
-    def _queue_test(self, cfg: MacroConfig, target: Optional[int] = None) -> None:
-        """独立的一轮测试，只扫描当前页，不进入清仓、补转或转换器确认流程。"""
-        template = RGBImage.load_ppm(cfg.resolve_template_path(self._base_dir))
-        rx, ry, rw, rh = cfg.get_search_rect()
-
-        def scan():
-            self._move(*cfg.vision_park_point(), cfg)
-            self._sleep(0.35, cfg)
-            frame = self._capture_fn(rx, ry, rw, rh)
-            if frame.is_mostly_black():
-                raise ValueError("识图区画面全黑，已停止")
-            return find_template_matches(frame, template, threshold=cfg.vision_threshold,
-                                         grey_rarity_only=True, max_matches=11)
-
-        self._switch_to_loadout(cfg, 1)
-        if scan():
-            raise ValueError("购买前当前页已有同款，请先移走，避免误选")
-        self._phase_buy(cfg, 1, target)
-        self._switch_to_loadout(cfg, 1)
-        self._sleep(0.55, cfg)
-        matches = scan()
-        expected = self.stats.bought_count
-        if len(matches) != expected or not expected:
-            raise ValueError(f"发出 {expected} 次购买，当前页匹配 {len(matches)} 件，未按 C。请核对库存，勿直接重试")
-        for index, m in enumerate(matches, 1):
-            self.stats.phase_text = f"仅入队 {index}/{expected}，不转换"
-            self._emit_stats()
-            self._move(rx + m.center_x, ry + m.center_y, cfg)
-            self._sleep(0.12, cfg)
-            self._press_or_hold_key("c", 0.045, cfg, "短按 C 入队")
-            self._sleep(0.15, cfg)
-        self.stats.phase_text = f"测试结束，已发出 {expected} 次入队操作，未转换。请核对游戏"
-        self._log(self.stats.phase_text)
-
     def _phase_convert(self, cfg: MacroConfig, round_idx: int, target: Optional[int] = None) -> None:
-        if cfg.mode == "queue_test":
-            raise ValueError("入队测试禁止转换")
         self._switch_to_loadout(cfg, round_idx)
         # 2. 切换到当前方案对应的分类（武器分类 / 芯片分类 / 自定义分类）
         meta = cfg.get_preset_meta()
@@ -740,12 +705,17 @@ class MacroEngine:
 
         # 3. 识别、加入物质转化器并执行转化（识图模式下支持单轮自动清仓循环，直到清空所有目标武器）
         if cfg.vault_scan_mode == "vision":
-            self._drain_convert_via_vision(cfg, round_idx, target if cfg.mode == "full" else 0)
+            self._drain_convert_via_vision(cfg, round_idx, target if cfg.mode in ("full", "queue_test") else 0)
             return
 
         queued_count = self._queue_items_via_grid(cfg, round_idx)
         if queued_count <= 0:
             self._log("⚠ 本轮未识别到可转化的目标武器，已安全跳过转化（零误拆）")
+            return
+        if cfg.mode == "queue_test":
+            self._log(f"🧪 测试模式：已入队 {queued_count} 件，不执行转化")
+            self.stats.phase_text = f"测试结束：已入队 {queued_count} 件（不转化），请核对游戏内转化器"
+            self._emit_stats()
             return
 
         self._open_and_confirm_converter(cfg, round_idx, queued_count, need_open=True)
@@ -910,11 +880,12 @@ class MacroEngine:
         """完整模式达量即转；仅库存模式逐屏清空后转换。"""
         template = RGBImage.load_ppm(cfg.resolve_template_path(self._base_dir))
         rx, ry, rw, rh = cfg.get_search_rect()
-        cx, cy = cfg.vision_park_point()
+        # 滚动时鼠标停在录入的滚动条位置（跨分辨率可用），未录入时回退到自动估算
+        cx, cy = cfg.scroll_point()
         queued = 0
         if expected is None:
-            expected = cfg.effective_items_per_round() if cfg.mode == "full" else 0
-        elif cfg.mode != "full":
+            expected = cfg.effective_items_per_round() if cfg.mode in ("full", "queue_test") else 0
+        elif cfg.mode not in ("full", "queue_test"):
             expected = 0
 
         def snapshot(after_scroll=False):
@@ -999,14 +970,20 @@ class MacroEngine:
         else:
             raise ValueError(f"多次复查后未清空或数量不足，已确认 {queued} 件，目标 {expected} 件，未转换")
         if queued:
-            self._log(f"本轮已确认 {queued}/{expected} 件，立即转换" if expected else f"整遍复查无剩余目标，统一转换 {queued} 件")
-            self._rec_begin("convert")
-            try:
-                if not self._open_and_confirm_converter(cfg, round_idx, queued, need_open=True):
-                    raise ValueError("转换未确认，停止下一轮购买")
-            finally:
-                self._rec_end("convert")
-            self._exit_converter_if_needed(cfg)
+            if cfg.mode == "queue_test":
+                # 测试模式：与完整流程一致地购买 / 识图 / 滚动 / 按 C 入队，但最后不执行转化
+                self._log(f"🧪 测试模式：已确认入队 {queued}/{expected} 件，不执行转化（请到游戏内核对物质转换器）")
+                self.stats.phase_text = f"测试结束：已入队 {queued} 件（不转化），请核对游戏内转化器"
+                self._emit_stats()
+            else:
+                self._log(f"本轮已确认 {queued}/{expected} 件，立即转换" if expected else f"整遍复查无剩余目标，统一转换 {queued} 件")
+                self._rec_begin("convert")
+                try:
+                    if not self._open_and_confirm_converter(cfg, round_idx, queued, need_open=True):
+                        raise ValueError("转换未确认，停止下一轮购买")
+                finally:
+                    self._rec_end("convert")
+                self._exit_converter_if_needed(cfg)
         self._try_refresh_vault_capacity(cfg)
 
     def _queue_items_via_grid(self, cfg: MacroConfig, round_idx: int) -> int:

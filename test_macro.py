@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
+import shutil
 import tempfile
 import time
 import unittest
@@ -169,12 +171,80 @@ class MacroUnitTests(unittest.TestCase):
         self.assertEqual(snap._square_end(1900, 1000, 1920, 1080), (1919, 1019))
         text = "\n".join(t + "\n" + b for t, b in TUTORIAL_SECTIONS)
         self.assertIn("1:1", text)
-        self.assertIn("滚动条中部", text)
-        self.assertIn("64 格", text)
+        self.assertNotIn("滚动条中部", text)
+        self.assertIn("物品列表底部", text)
+        self.assertNotIn("64 格", text)
+        self.assertNotIn("16 把", text)
+        self.assertIn("滚动条", text)
+        self.assertIn("默认 E", text)
         self.assertIn("小手枪卡片的中心", text)
         cfg = MacroConfig()
         self.assertFalse(cfg.tutorial_seen)
         self.assertTrue(MacroConfig.from_dict({**cfg.to_dict(), "tutorial_seen": True}).tutorial_seen)
+
+    def test_snip_banner_hides_when_mouse_passes_over(self):
+        from app import ScreenSnipOverlay
+
+        class FakeCanvas:
+            def __init__(self):
+                self.hidden = []
+
+            def itemconfigure(self, item, **kw):
+                self.hidden.append((item, kw))
+
+        snap = ScreenSnipOverlay.__new__(ScreenSnipOverlay)
+        snap._banner_hidden = False
+        snap._banner_box = (100, 10, 300, 60)
+        snap._banner_ids = [11, 12]
+        snap.canvas = FakeCanvas()
+        # 横幅外：不隐藏
+        snap._hide_banner_if_over(50, 30)
+        self.assertFalse(snap._banner_hidden)
+        self.assertEqual(snap.canvas.hidden, [])
+        # 鼠标经过横幅（含拖框经过）：隐藏横幅
+        snap._hide_banner_if_over(150, 30)
+        self.assertTrue(snap._banner_hidden)
+        self.assertEqual([c[0] for c in snap.canvas.hidden], [11, 12])
+        self.assertTrue(all(c[1].get("state") == "hidden" for c in snap.canvas.hidden))
+        # 已隐藏后不再重复操作
+        snap._hide_banner_if_over(160, 40)
+        self.assertEqual(len(snap.canvas.hidden), 2)
+
+    def test_bundled_default_config_is_1080p_without_sample(self):
+        import app as appmod
+
+        root = Path(__file__).resolve().parent
+        bundled = root / "default_config.json"
+        self.assertTrue(bundled.exists())
+        data = json.loads(bundled.read_text(encoding="utf-8"))
+        self.assertFalse(data.get("disclaimer_accepted"))
+        self.assertFalse(data.get("tutorial_seen"))
+        cfg = MacroConfig.from_dict(data)
+        for key in (
+            "armory_item_point", "buy_confirm_point", "vault_search_top_left",
+            "vault_search_bottom_right", "vault_scroll_point", "credit_ocr_top_left",
+            "credit_ocr_bottom_right", "converter_icon_point", "converter_confirm_point",
+        ):
+            pt = getattr(cfg, key)
+            self.assertTrue(pt.is_valid(), key)
+            self.assertEqual((pt.client_width, pt.client_height), (1920, 1080), key)
+        self.assertEqual((cfg.armory_switch_key, cfg.vault_switch_key, cfg.vault_category_key), ("e", "q", "s"))
+        self.assertEqual(cfg.mode, "full")
+        self.assertEqual(cfg.template_path, "target_template.ppm")
+        # 首次运行（无 config.json）时复制随包默认配置；已有 config.json 不覆盖
+        with tempfile.TemporaryDirectory() as folder:
+            tmp = Path(folder)
+            shutil.copyfile(bundled, tmp / "default_config.json")
+            target = tmp / "config.json"
+            with patch.object(appmod, "CONFIG_PATH", target), patch.object(appmod, "APP_DIR", tmp):
+                self.assertTrue(appmod.ensure_initial_config())
+                self.assertTrue(target.exists())
+                self.assertEqual(MacroConfig.load(target).vault_scroll_point.client_width, 1920)
+                # 已有配置后不再覆盖
+                self.assertFalse(appmod.ensure_initial_config())
+                target.write_text('{"mode": "convert_only"}', encoding="utf-8")
+                self.assertFalse(appmod.ensure_initial_config())
+                self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["mode"], "convert_only")
 
     def test_unified_wizard_steps_cover_points_and_regions(self):
         from app import MarathonSimpleApp
@@ -194,42 +264,49 @@ class MacroUnitTests(unittest.TestCase):
         self.assertEqual(
             [k for _, k, _, _ in steps],
             [
-                "armory_tab_point", "armory_item_point", "buy_confirm_point", "vault_tab_point",
-                "vault_search", "template", "credit_ocr",
-                "vault_category_point", "converter_icon_point", "converter_confirm_point",
+                "armory_item_point", "buy_confirm_point",
+                "vault_search", "vault_scroll_point", "template", "credit_ocr",
+                "converter_icon_point", "converter_confirm_point",
             ],
         )
         self.assertEqual(
             [kind for kind, *_ in steps],
-            ["point"] * 4 + ["vault_area", "sample", "credit_area"] + ["point"] * 3,
+            ["point", "point", "vault_area", "point", "sample", "credit_area", "point", "point"],
         )
         prompts = {k: prompt for _, k, _, prompt in steps}
         self.assertIn("小手枪卡片的中心", prompts["armory_item_point"])
-        self.assertIn("滚动条中部", prompts["vault_search"])
-        self.assertIn("64 格", prompts["vault_search"])
+        self.assertNotIn("滚动条中部", prompts["vault_search"])
+        self.assertIn("物品列表底部", prompts["vault_search"])
+        self.assertNotIn("16 把", prompts["vault_search"])
+        self.assertNotIn("64 格", prompts["vault_search"])
+        self.assertIn("滚动条", prompts["vault_scroll_point"])
         self.assertIn("1:1", prompts["template"])
         self.assertIn("从仓库里选一把小手枪", prompts["template"])
-        # 仅入队测试：四点 + 保险库区 + 样本，不含余额/分类/转化器
+        # 切换界面用快捷键，不再有军械库/保险库/分类图标的点击点位
+        self.assertNotIn("armory_tab_point", prompts)
+        self.assertNotIn("vault_tab_point", prompts)
+        self.assertNotIn("vault_category_point", prompts)
+        # 测试模式：步骤与完整流程完全一致（含滚动条 / 余额区 / 转化器点位）
         q = MacroConfig(mode="queue_test", buy_action_mode="menu_then_buy")
         self.assertEqual(
             [k for _, k, _, _ in ui._build_wizard_steps(q)],
             [
-                "armory_tab_point", "armory_item_point", "buy_confirm_point", "vault_tab_point",
-                "vault_search", "template",
+                "armory_item_point", "buy_confirm_point",
+                "vault_search", "vault_scroll_point", "template", "credit_ocr",
+                "converter_icon_point", "converter_confirm_point",
             ],
         )
-        # 仅转化：不录购买点/不录余额，但需要保险库区、样本与分类/转化器点位
+        # 仅转化：不录购买点/不录余额，但需要保险库区、滚动条、样本与转化器点位
         c = MacroConfig(
             mode="convert_only",
             buy_action_mode="menu_then_buy",
-            vault_category_mode="click",
             converter_open_mode="click",
             converter_confirm_mode="smart_confirm",
             converter_exit_mode="none",
         )
         self.assertEqual(
             [k for _, k, _, _ in ui._build_wizard_steps(c)],
-            ["vault_search", "template", "vault_category_point", "converter_icon_point", "converter_confirm_point"],
+            ["vault_search", "vault_scroll_point", "template", "converter_icon_point", "converter_confirm_point"],
         )
 
     def test_wizard_point_recording_saves_and_advances(self):
@@ -249,7 +326,7 @@ class MacroUnitTests(unittest.TestCase):
         ui._append_log = Mock()
         ui._snip_active = False
         ui._wizard_steps = [
-            ("point", "armory_tab_point", "商店 · 军械库", "移到军械库标签，右键标记"),
+            ("point", "armory_item_point", "目标商品", "放到小手枪卡片中心，右键标记"),
             ("point", "buy_confirm_point", "购买入库", "移到购买并放入保险库，右键标记"),
         ]
         ui._wizard_idx = 0
@@ -264,14 +341,46 @@ class MacroUnitTests(unittest.TestCase):
             self.assertFalse(path.exists())
             ui._record_wizard_point()
             self.assertEqual(ui._wizard_idx, 1)
-            self.assertEqual(ui.config.armory_tab_point, Point(70, 20, True, 1280, 720))
+            self.assertEqual(ui.config.armory_item_point, Point(70, 20, True, 1280, 720))
             ui._record_wizard_point()
             self.assertEqual(ui._wizard_idx, -1)
             saved = MacroConfig.load(path)
             self.assertEqual(saved.buy_action_mode, "menu_then_buy")
             self.assertEqual(saved.buy_confirm_point, Point(350, 400, True, 1280, 720))
-            self.assertEqual(saved.armory_tab_point, Point(70, 20, True, 1280, 720))
+            self.assertEqual(saved.armory_item_point, Point(70, 20, True, 1280, 720))
             ui.engine.start.assert_not_called()
+
+    def test_scroll_point_prefers_recorded_scrollbar(self):
+        cfg = MacroConfig(
+            vault_search_top_left=Point(100, 200, True, 1280, 720),
+            vault_search_bottom_right=Point(700, 650, True, 1280, 720),
+        )
+        # 未录入滚动条时回退到按识图区估算的停靠点
+        self.assertEqual(cfg.scroll_point(), cfg.vision_park_point())
+        cfg.vault_scroll_point = Point(720, 310)
+        self.assertEqual(cfg.scroll_point(), (720, 310))
+        # 窗口模式：录入的滚动条点位按窗口客户区偏移换算成桌面坐标
+        cfg.vault_scroll_point = Point(700, 300, True, 1280, 720)
+        self.assertEqual(cfg.for_window((100, 50, 1280, 720)).scroll_point(), (800, 350))
+        # 滚动条点位也是必填项
+        bad = MacroConfig(mode="full", vault_scan_mode="vision")
+        self.assertIn(
+            "未设置「滚动条」坐标（一键录入时把鼠标移到保险库右侧滚动条上右键标记）",
+            bad.validate(base_dir=Path(".")),
+        )
+        # 旧版点击切换配置加载时自动迁移为默认快捷键 E / Q / S
+        migrated = MacroConfig.from_dict({
+            **MacroConfig().to_dict(),
+            "armory_switch_mode": "click", "armory_switch_key": "",
+            "vault_switch_mode": "click", "vault_switch_key": "",
+            "vault_category_mode": "click", "vault_category_key": "",
+        })
+        self.assertEqual((migrated.armory_switch_mode, migrated.armory_switch_key), ("key", "e"))
+        self.assertEqual((migrated.vault_switch_mode, migrated.vault_switch_key), ("key", "q"))
+        self.assertEqual((migrated.vault_category_mode, migrated.vault_category_key), ("key", "s"))
+        # 已用快捷键且明确留空的保持留空
+        kept = MacroConfig.from_dict({**MacroConfig().to_dict(), "vault_switch_key": ""})
+        self.assertEqual(kept.vault_switch_key, "")
 
     def test_vision_park_point(self):
         cfg = MacroConfig(vault_search_top_left=Point(100, 200), vault_search_bottom_right=Point(766, 967))
@@ -303,7 +412,7 @@ class MacroUnitTests(unittest.TestCase):
         ui._refresh_calib_summary = Mock()
         ui._collect_config = lambda: MacroConfig.from_dict(ui.config.to_dict())
         ui._wizard_steps = [
-            ("point", "armory_tab_point", "商店 · 军械库", "移到军械库标签，右键标记"),
+            ("point", "armory_item_point", "目标商品", "放到小手枪卡片中心，右键标记"),
             ("vault_area", "vault_search", "保险库识图区", "画面定格后左键拖框"),
         ]
         ui._wizard_idx = 0
@@ -323,7 +432,7 @@ class MacroUnitTests(unittest.TestCase):
             ui._on_hotkey_n()
             self.assertEqual(ui._wizard_idx, 0)
             # 已录入后按 N 跳过，进入拖框步骤（未开始录入，不自动定格）
-            ui.config.armory_tab_point = Point(10, 10, True, 1280, 720)
+            ui.config.armory_item_point = Point(10, 10, True, 1280, 720)
             ui._on_hotkey_n()
             self.assertEqual(ui._wizard_idx, 1)
             self.assertFalse(ui._wizard_armed)
@@ -395,7 +504,7 @@ class MacroUnitTests(unittest.TestCase):
     def test_window_guide_and_scheme_roundtrip(self):
         cfg = MacroConfig(buy_action_mode="menu_then_buy")
         self.assertEqual([k for k, _, _ in guide_steps(cfg)],
-                         ["armory_tab_point", "armory_item_point", "buy_confirm_point", "vault_tab_point"])
+                         ["armory_item_point", "buy_confirm_point"])
         client = (100, 200, 1280, 720)
         for i, (key, _, _) in enumerate(guide_steps(cfg)):
             setattr(cfg, key, Point.record(200 + i, 220, client))
@@ -407,63 +516,129 @@ class MacroUnitTests(unittest.TestCase):
         self.assertFalse(other.buy_confirm_point.is_valid())
         other.switch_scheme(old)
         self.assertEqual(other.buy_confirm_point, cfg.buy_confirm_point)
-        self.assertEqual(other.for_window((300, 400, 1280, 720)).buy_confirm_point.x, 402)
-        self.assertEqual(other.buy_confirm_point.x, 102)
+        self.assertEqual(other.for_window((300, 400, 1280, 720)).buy_confirm_point.x, 401)
+        self.assertEqual(other.buy_confirm_point.x, 101)
         with self.assertRaises(ValueError):
             other.for_window((300, 400, 1920, 1080))
 
-    def test_queue_trial_isolated_from_conversion(self):
-        scene, tpl = _make_synthetic_vault_scene()
+    def test_test_mode_matches_full_flow_with_25_items(self):
+        from contextlib import nullcontext
+
+        # 1) 目标固定 25 件（受仓库空位限制），不再限制 10 件
+        cfg = MacroConfig(
+            mode="queue_test",
+            buy_action_mode="menu_then_buy",
+            auto_calc_max_buy=True,
+            vault_used_slots=200,
+            vault_total_slots=480,
+            item_slot_size=4,
+            vault_reserve_slots=4,
+            max_buy_cap_per_round=0,
+            cost_per_item=50,
+        )
+        self.assertEqual(cfg.compute_max_buy_count(), 69)
+        self.assertEqual(cfg.effective_items_per_round(), 25)
+        self.assertEqual(cfg.plan_round_targets(0), (1250, [25], 25))
+        self.assertEqual(cfg.plan_round_targets(99999), (1250, [25], 25))
+        # 仓库空位不足 25 时按空位来
+        cfg.vault_used_slots = 464  # 空 16 格，预留 4 格 → 12 格 → 3 把
+        self.assertEqual(cfg.effective_items_per_round(), 3)
+        self.assertEqual(cfg.plan_round_targets(0), (150, [3], 3))
+
+        # 2) 测试模式校验与完整流程一致：同样要求滚动条等全部点位
+        q = MacroConfig(mode="queue_test", buy_action_mode="menu_then_buy")
+        self.assertIn(
+            "未设置「滚动条」坐标（一键录入时把鼠标移到保险库右侧滚动条上右键标记）",
+            q.validate(base_dir=Path(".")),
+        )
+
+        # 3) 引擎走完整流程（购买 + 识图转化），不再走只入队不转化的隔离流程
+        driver = FakeDriver("Marathon")
+        engine = MacroEngine(driver)
+        cfg = MacroConfig(
+            mode="queue_test",
+            buy_action_mode="menu_then_buy",
+            rounds=1,
+            round_targets=[25],
+            require_window_focus=True,
+            window_title_keyword="Marathon",
+            enable_corner_failsafe=False,
+            dry_run=False,
+        )
+        phases = []
+
+        def fake_buy(c, r, target):
+            phases.append(("buy", r, target))
+            engine.stats.bought_count += target
+
+        def fake_convert(c, r, target):
+            phases.append(("convert", r, target))
+
+        with patch.object(engine, "_phase_buy", side_effect=fake_buy), \
+                patch.object(engine, "_phase_convert", side_effect=fake_convert):
+            engine._run_loop(cfg, countdown_sec=0)
+        self.assertEqual(phases, [("buy", 1, 25), ("convert", 1, 25)])
+        self.assertEqual(engine.stats.bought_count, 25)
+        # 测试模式不转化
+        self.assertEqual(engine.stats.converted_count, 0)
+        self.assertEqual(engine.stats.estimated_xp, 0)
+        self.assertIn("不转化", engine.stats.phase_text)
+        self.assertEqual(engine.stats.state, "idle")
+
+        # 4) 只有 1 轮：不进入首轮录制 / 后续回放分支
+        calls = []
+        engine2 = MacroEngine(FakeDriver("Marathon"))
+        cfg2 = MacroConfig(
+            mode="queue_test", buy_action_mode="menu_then_buy", rounds=1, round_targets=[25],
+            require_window_focus=True, window_title_keyword="Marathon", enable_corner_failsafe=False,
+        )
+        with patch.object(engine2, "_record_round", side_effect=lambda *a: calls.append("record")), \
+                patch.object(engine2, "_replay_round", side_effect=lambda *a: calls.append("replay")), \
+                patch.object(engine2, "_run_round", side_effect=lambda c, r, t: calls.append(("run", r, t))):
+            engine2._run_loop(cfg2, countdown_sec=0)
+        self.assertEqual(calls, [("run", 1, 25)])
+
+    def test_test_mode_queues_without_converting(self):
+        sw, sh = 500, 500
+        buf = bytearray([18, 20, 22] * (sw * sh))
+        for i in range(25):
+            _draw_weapon_card(buf, sw, 10 + (i % 5) * 98, 10 + (i // 5) * 95, (195, 197, 200))
+        scene = RGBImage(width=sw, height=sh, data=bytes(buf))
+        tpl = scene.crop(10, 10, 80, 80)
         with tempfile.TemporaryDirectory() as folder:
             tpl.save_ppm(Path(folder) / "target_template.ppm")
-            cfg = MacroConfig(mode="queue_test", rounds=50, items_per_round=51,
-                              buy_action_mode="menu_then_buy")
-            client = (0, 0, 1280, 720)
-            for i, (key, _, _) in enumerate(get_calibration_steps(cfg)):
-                setattr(cfg, key, Point.record(100 + i * 60, 100, client))
-            cfg.vault_search_top_left = Point.record(700, 100, client)
-            cfg.vault_search_bottom_right = Point.record(1100, 400, client)
-            driver = FakeDriver()
-            driver.get_game_client = lambda kw: client
-            menu = iter([45, 135] * 10)
-            def capture(x, y, w, h):
-                return scene if w != 64 else RGBImage(w, h, bytes([next(menu)]) * (w*h*3))
-            eng = MacroEngine(driver, capture_fn=capture, base_dir=Path(folder))
+            driver = FakeDriver("Marathon")
+            cfg = MacroConfig(
+                mode="queue_test",
+                buy_action_mode="menu_then_buy",
+                vault_scan_mode="vision",
+                vault_category_mode="key",
+                vault_category_key="",
+                vault_search_top_left=Point(0, 0),
+                vault_search_bottom_right=Point(sw - 1, sh - 1),
+                vault_scroll_point=Point(sw - 8, sh // 2),
+                scroll_limit=1,
+                queue_item_key="c",
+                queue_key_hold_sec=0.02,
+                queue_hover_settle_sec=0.02,
+                queue_step_interval_sec=0.02,
+            )
+            engine = MacroEngine(driver, base_dir=Path(folder), capture_fn=lambda *a: scene)
             from vision import MatchResult
-            matches = [MatchResult(i % 4 * 90, i // 4 * 90, 80, 80, 1) for i in range(10)]
-            with patch.object(eng, "_sleep"), patch("engine.find_template_matches", side_effect=[[], matches]), \
-                    patch.object(eng, "_open_and_confirm_converter") as convert:
-                ok, msg = eng.start(cfg, countdown_sec=0)
-                self.assertTrue(ok, msg)
-                eng.join(2)
-                convert.assert_not_called()
-            self.assertEqual(eng.stats.bought_count, 10, eng.stats.phase_text)
-            self.assertEqual(driver.events.count(("mouse_down", "right")), 10)
-            self.assertEqual(driver.events.count(("key_down", "c")), 10)
-            self.assertEqual(eng.stats.converted_count, 0)
-            self.assertEqual(eng.stats.total_rounds, 1)
-            self.assertFalse(driver.held_keys or driver.held_mouse)
-
-            # 购买前已有同款，不能把旧库存算作新购入的物品。
-            driver.events.clear()
-            with patch.object(eng, "_sleep"), patch("engine.find_template_matches", return_value=matches):
-                ok, msg = eng.start(cfg, countdown_sec=0)
-                self.assertTrue(ok, msg)
-                eng.join(2)
-            self.assertEqual(eng.stats.bought_count, 0)
-            self.assertIn("已有同款", eng.stats.phase_text)
-            self.assertNotIn(("key_down", "c"), driver.events)
-
-            # 当菜单正常打开但入库数对不上，不能按 C 或执行转换。
-            menu = iter([45, 135] * 10)
-            driver.events.clear()
-            with patch.object(eng, "_sleep"), patch("engine.find_template_matches", side_effect=[[], matches[:9]]):
-                ok, msg = eng.start(cfg, countdown_sec=0)
-                self.assertTrue(ok, msg)
-                eng.join(2)
-            self.assertIn("匹配 9 件", eng.stats.phase_text)
-            self.assertNotIn(("key_down", "c"), driver.events)
-            self.assertEqual(eng.stats.converted_count, 0)
+            matches = [MatchResult(10 + (i % 5) * 98, 10 + (i // 5) * 95, 80, 80, 1) for i in range(25)]
+            with patch("engine.find_template_matches", return_value=matches), \
+                    patch("engine.has_queue_marker",
+                          side_effect=lambda frame, m: driver.events.count(("key_down", "c")) > 0), \
+                    patch.object(engine, "_sleep"), \
+                    patch.object(engine, "_open_and_confirm_converter") as confirm, \
+                    patch.object(engine, "_try_refresh_vault_capacity"):
+                engine._drain_convert_via_vision(cfg, 1, 25)
+            # 照常逐把按 C 入队 25 件，但不打开转化器、不转化
+            confirm.assert_not_called()
+            self.assertEqual(driver.events.count(("key_down", "c")), 25)
+            self.assertEqual(engine.stats.converted_count, 0)
+            self.assertEqual(engine.stats.estimated_xp, 0)
+            self.assertIn("不转化", engine.stats.phase_text)
 
     def test_vk_resolution(self) -> None:
         self.assertEqual(resolve_vk("c"), ord("C"))
@@ -562,6 +737,7 @@ class MacroUnitTests(unittest.TestCase):
             cfg.vault_scan_mode = "vision"
             cfg.vault_search_top_left = Point(1000, 200)
             cfg.vault_search_bottom_right = Point(1400, 500)
+            cfg.vault_scroll_point = Point(1420, 330)
             cfg.scroll_notches = 4
             cfg.drain_all_in_vault = True
             cfg.vision_grey_rarity_only = True
@@ -741,6 +917,7 @@ class MacroUnitTests(unittest.TestCase):
             cfg.vault_scan_mode = "vision"
             cfg.vault_search_top_left = Point(1000, 200)
             cfg.vault_search_bottom_right = Point(1400, 500)
+            cfg.vault_scroll_point = Point(1420, 330)
             cfg.converter_confirm_mode = "smart_confirm"
             cfg.converter_confirm_point = Point(716, 1232, enabled=True)
 
@@ -774,6 +951,7 @@ class MacroUnitTests(unittest.TestCase):
             cfg.vault_scan_mode = "vision"
             cfg.vault_search_top_left = Point(1000, 200)
             cfg.vault_search_bottom_right = Point(1320, 340)
+            cfg.vault_scroll_point = Point(1340, 260)
             cfg.scroll_limit = 10
             cfg.vision_grey_rarity_only = True
 
@@ -829,10 +1007,8 @@ class MacroUnitTests(unittest.TestCase):
         self.assertEqual(
             keys,
             [
-                "armory_tab_point",
                 "armory_item_point",
-                "vault_tab_point",
-                "vault_category_point",
+                "vault_scroll_point",
                 "converter_icon_point",
                 "converter_confirm_point",
             ],
@@ -922,7 +1098,7 @@ class MacroUnitTests(unittest.TestCase):
         self.assertEqual(cfg.round_targets, [])
 
         cfg.mode = "queue_test"
-        self.assertEqual(cfg.plan_round_targets(0), (500, [10], 10))
+        self.assertEqual(cfg.plan_round_targets(0), (1250, [25], 25))
         cfg.mode = "buy_only"
         self.assertEqual(cfg.plan_round_targets(0), (2350, [47], 47))
         self.assertEqual(cfg.plan_round_targets(5000), (2350, [47], 47))

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import queue
+import shutil
 import sys
 import threading
 import time
@@ -57,14 +58,33 @@ from tutorial import TUTORIAL_SECTIONS, TUTORIAL_TITLE
 
 APP_DIR = get_app_dir()
 CONFIG_PATH = APP_DIR / "config.json"
+DEFAULT_CONFIG_NAME = "default_config.json"
 
-SWITCH_MODE_LABELS = {
-    "点击标签/图标": "click",
-    "按快捷键切换": "key",
-    "不切换（手动切）": "none",
-}
+
+def ensure_initial_config() -> bool:
+    """首次运行且本地没有 config.json 时，复制随包附带的默认配置。
+
+    发布包内置了 1920×1080 分辨率下录好的点位（default_config.json），
+    样本图 target_template.ppm 不随包分发，需要用户自行走一遍一键录入截取。
+    """
+    if CONFIG_PATH.exists():
+        return False
+    candidates: List[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / DEFAULT_CONFIG_NAME)
+    candidates.append(APP_DIR / DEFAULT_CONFIG_NAME)
+    for src in candidates:
+        try:
+            if src.exists():
+                shutil.copyfile(src, CONFIG_PATH)
+                return True
+        except Exception:
+            continue
+    return False
+
 BUY_MODE_LABELS = {
-    "右键商品 → 购买并放入保险库（四点引导）": "menu_then_buy",
+    "右键商品 → 购买并放入保险库": "menu_then_buy",
     "按住 Ctrl + 长按左键（购买并放入保险库，推荐）": "ctrl_hold_item",
     "左键直接点击商品": "click_item",
     "左键长按商品": "hold_item",
@@ -87,7 +107,7 @@ EXIT_CONV_LABELS = {
 }
 MODE_LABELS = {
     "完整运行（购买 → 转化，首轮录制 / 后续极速回放）": "full",
-    "仅入队测试（最多 10 件，不转化）": "queue_test",
+    "测试（25 件，不转化）": "queue_test",
     "只转化保险库库存": "convert_only",
     "只购买入库": "buy_only",
 }
@@ -279,6 +299,9 @@ class ScreenSnipOverlay:
         self._start_xy: Optional[Tuple[int, int]] = None
         self._rect_id: Optional[int] = None
         self._size_id: Optional[int] = None
+        self._banner_ids: List[int] = []
+        self._banner_box: Optional[Tuple[int, int, int, int]] = None
+        self._banner_hidden: bool = False
 
         sw, sh = screenshot.width, screenshot.height
         self.win = tk.Toplevel(root)
@@ -294,25 +317,55 @@ class ScreenSnipOverlay:
         self.canvas.pack(fill="both", expand=True)
         self.canvas.create_image(0, 0, anchor="nw", image=self._photo)
 
-        self.canvas.create_rectangle(
-            max(0, sw // 2 - 430), 14, min(sw, sw // 2 + 430), 66, fill="#0f172a", outline="#38bdf8", width=2
+        bx0, by0 = max(0, sw // 2 - 430), 14
+        bx1, by1 = min(sw, sw // 2 + 430), 66
+        banner_rect = self.canvas.create_rectangle(
+            bx0, by0, bx1, by1, fill="#0f172a", outline="#38bdf8", width=2
         )
-        self.canvas.create_text(
+        banner_text_id = self.canvas.create_text(
             sw // 2,
             40,
             text=f"{banner_text}  （按住左键拖框松手确认 · 右键或 Esc 取消）",
             fill="#ffffff",
             font=("Microsoft YaHei UI", 10, "bold"),
         )
+        self._banner_ids = [banner_rect, banner_text_id]
+        # 提示横幅（含文字实际范围）的命中区域：鼠标经过时隐藏，避免挡住要拖框的位置
+        try:
+            tb = self.canvas.bbox(banner_text_id)
+        except Exception:
+            tb = None
+        if tb:
+            bx0, by0 = min(bx0, tb[0]), min(by0, tb[1])
+            bx1, by1 = max(bx1, tb[2]), max(by1, tb[3])
+        self._banner_box = (bx0 - 4, by0 - 4, bx1 + 4, by1 + 4)
 
         self.canvas.bind("<ButtonPress-1>", self._on_press)
         self.canvas.bind("<B1-Motion>", self._on_drag)
         self.canvas.bind("<ButtonRelease-1>", self._on_release)
+        self.canvas.bind("<Motion>", self._on_motion)
         self.canvas.bind("<ButtonPress-3>", lambda _e: self._abort())
         self.win.bind("<Escape>", lambda _e: self._abort())
         self.win.focus_force()
 
+    def _hide_banner_if_over(self, x: int, y: int) -> None:
+        """鼠标（含拖框过程）经过顶部提示横幅时隐藏横幅，避免遮挡选区。"""
+        if self._banner_hidden or not self._banner_box:
+            return
+        x0, y0, x1, y1 = self._banner_box
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            self._banner_hidden = True
+            for item in self._banner_ids:
+                try:
+                    self.canvas.itemconfigure(item, state="hidden")
+                except Exception:
+                    pass
+
+    def _on_motion(self, event: tk.Event) -> None:
+        self._hide_banner_if_over(int(event.x), int(event.y))
+
     def _on_press(self, event: tk.Event) -> None:
+        self._hide_banner_if_over(int(event.x), int(event.y))
         self._start_xy = (int(event.x), int(event.y))
         if self._rect_id is not None:
             self.canvas.delete(self._rect_id)
@@ -342,6 +395,7 @@ class ScreenSnipOverlay:
             return
         x0, y0 = self._start_xy
         x1, y1 = int(event.x), int(event.y)
+        self._hide_banner_if_over(x1, y1)
         if self._square:
             x1, y1 = self._square_end(x0, y0, x1, y1)
         self.canvas.coords(self._rect_id, x0, y0, x1, y1)
@@ -400,6 +454,7 @@ class MarathonSimpleApp:
             base_dir=APP_DIR,
             on_capacity=lambda u, t: self.ui_queue.put(lambda u_=u, t_=t: self._on_engine_capacity(u_, t_)),
         )
+        ensure_initial_config()
         self.config = MacroConfig.load(CONFIG_PATH)
         if not CONFIG_PATH.exists():
             self.config.mode = "queue_test"
@@ -712,14 +767,14 @@ class MarathonSimpleApp:
             return
         max_items = cfg.compute_max_buy_count()
         if cfg.mode == "queue_test":
-            max_items = min(10, max_items)
+            max_items = min(25, max_items)
         if max_items > 0:
             self.var_capacity_text.set(f"保险库 {used}/{total} · 空 {free} 格 · 本轮最多 {max_items} 件")
         else:
             self.var_capacity_text.set(f"保险库 {used}/{total} · 空 {free} 格 · 没有空位")
         if cfg.mode == "queue_test":
             self.var_plan_text.set(
-                f"仅入队测试：1 轮最多 {max_items} 件（不转换）· 开始前自动重读仓库容量"
+                f"测试：1 轮 {max_items} 件 · 流程与完整模式一致（购买 → 识图 → 滚动入队），但不转化 · 开始前自动重读仓库容量"
             )
             return
         balance = max(0, int(cfg.last_credit_balance))
@@ -1066,26 +1121,33 @@ class MarathonSimpleApp:
         """生成统一录入步骤：[(kind, key, label, prompt), ...]。
 
         kind = "point"（右键标记鼠标位置）或 "vault_area" / "sample" / "credit_area"（自动定格后左键拖框）。
-        顺序：军械库购买四点 → 保险库识图区 → 目标样本 → 余额识别区 → 分类/转化器点位。
+        顺序：军械库购买两点 → 保险库识图区 → 滚动条 → 目标样本 → 余额识别区 → 转化器点位。
+        军械库 / 保险库 / 物品分类的界面切换统一用快捷键（默认 E / Q / S），不再录入点击点位。
         """
         meta = cfg.get_preset_meta()
         calib = get_calibration_steps(cfg)
         guide_keys = set(GUIDE_KEYS)
         buy_steps = [("point", k, lab, pr) for k, lab, pr in calib if k in guide_keys]
-        rest_steps = [("point", k, lab, pr) for k, lab, pr in calib if k not in guide_keys]
+        rest_steps = [
+            ("point", k, lab, pr) for k, lab, pr in calib
+            if k not in guide_keys and k != "vault_scroll_point"
+        ]
         region_steps: List[Tuple[str, str, str, str]] = []
         need_vision = cfg.mode != "buy_only" and cfg.vault_scan_mode == "vision"
         if need_vision:
             region_steps.append((
                 "vault_area", "vault_search", "保险库识图区",
-                "仓库界面：从左上角「全部」字样开始拖框，下边框到 16 把小手枪占用的底边（64 格底边，不要多），"
-                "右边框从滚动条中部穿过（不超出、不遗漏滚动条）",
+                "仓库界面：从左上角「全部」字样开始拖框，下边框拖到保险库物品列表底部",
+            ))
+            region_steps.append((
+                "point", "vault_scroll_point", "滚动条",
+                "把鼠标移到保险库右侧的滚动条上（之后滚动时鼠标会停在这里），右键标记",
             ))
             region_steps.append((
                 "sample", "template", f"目标样本 · {meta['item_label']}",
                 "从仓库里选一把小手枪，左键拖框框住整张卡片（1:1 正方形，含左上角品质角标），用于后续识别",
             ))
-        if cfg.mode == "full":
+        if cfg.mode in ("full", "queue_test"):
             region_steps.append((
                 "credit_area", "credit_ocr", "余额识别区",
                 "左键拖框框住左上角信用点数字（如 126,527，四周留一点边距）",
@@ -1312,7 +1374,7 @@ class MarathonSimpleApp:
                 self._advance_wizard()
 
             self._begin_snip(
-                "仓库界面：从左上「全部」拖到 16 把小手枪底边(64格底边，不要多)，右边框穿过滚动条中部",
+                "仓库界面：从左上「全部」拖到保险库物品列表底部",
                 _done, keep_wizard=True,
             )
             return
@@ -1439,7 +1501,7 @@ class MarathonSimpleApp:
                 time.sleep(2.0)
                 runtime = cfg.for_window(get_game_client(cfg.window_title_keyword)) if cfg.uses_client_points() else cfg
                 rx, ry, rw, rh = runtime.get_search_rect()
-                park_x, park_y = runtime.vision_park_point()
+                park_x, park_y = runtime.scroll_point()
                 self.driver.move_mouse(park_x, park_y, duration=0.06)
                 time.sleep(0.22)
 
@@ -1944,7 +2006,7 @@ class MarathonSimpleApp:
         )
 
     def _start_plain(self, cfg: MacroConfig) -> None:
-        """仅入队测试 / 只购买：不弹轮数窗口，按容量上限直接启动。"""
+        """测试（固定 1 轮 25 件）/ 只购买：不弹轮数窗口，按容量上限直接启动。"""
         spent, targets, total = cfg.plan_round_targets(0)
         if not targets:
             messagebox.showwarning("无法开始", "保险库没有空位或配置不足。")
@@ -2005,18 +2067,15 @@ class MarathonSimpleApp:
         self._adv_win = win
         cfg = self.config
 
-        v_armory_sw = tk.StringVar(value=_rev(SWITCH_MODE_LABELS).get(cfg.armory_switch_mode, "点击标签/图标"))
         v_armory_key = tk.StringVar(value=cfg.armory_switch_key)
         v_buy_mode = tk.StringVar(
-            value=_rev(BUY_MODE_LABELS).get(cfg.buy_action_mode, "右键商品 → 购买并放入保险库（四点引导）")
+            value=_rev(BUY_MODE_LABELS).get(cfg.buy_action_mode, "右键商品 → 购买并放入保险库")
         )
         v_buy_key = tk.StringVar(value=cfg.buy_key)
         v_buy_hold = tk.StringVar(value=f"{cfg.buy_hold_sec:.2f}")
         v_buy_interval = tk.StringVar(value=str(int(round(cfg.buy_interval_sec * 1000))))
         v_buy_menu = tk.StringVar(value=str(int(round(cfg.buy_menu_delay_sec * 1000))))
-        v_vault_sw = tk.StringVar(value=_rev(SWITCH_MODE_LABELS).get(cfg.vault_switch_mode, "点击标签/图标"))
         v_vault_key = tk.StringVar(value=cfg.vault_switch_key)
-        v_cat_mode = tk.StringVar(value=_rev(SWITCH_MODE_LABELS).get(cfg.vault_category_mode, "点击标签/图标"))
         v_cat_key = tk.StringVar(value=cfg.vault_category_key)
         v_queue_key = tk.StringVar(value=cfg.queue_item_key)
         v_thresh = tk.StringVar(value=str(int(round(cfg.vision_threshold * 100))))
@@ -2079,9 +2138,9 @@ class MarathonSimpleApp:
 
         f1 = section(left, "1. 军械库购买")
         row(f1, 0, "切到军械库", lambda h: (
-            ttk.Combobox(h, textvariable=v_armory_sw, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
-            lbl(h, " 快捷键(可留空)").pack(side="left"),
+            lbl(h, "快捷键 ").pack(side="left"),
             ttk.Entry(h, textvariable=v_armory_key, width=5).pack(side="left", padx=4),
+            lbl(h, "（默认 E，可留空）").pack(side="left"),
         ))
         row(f1, 1, "如何买下商品", lambda h: ttk.Combobox(
             h, textvariable=v_buy_mode, values=list(BUY_MODE_LABELS), state="readonly", width=36
@@ -2099,14 +2158,14 @@ class MarathonSimpleApp:
 
         f2 = section(left, "2. 保险库与识图")
         row(f2, 0, "切到保险库", lambda h: (
-            ttk.Combobox(h, textvariable=v_vault_sw, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
-            lbl(h, " 快捷键(可留空)").pack(side="left"),
+            lbl(h, "快捷键 ").pack(side="left"),
             ttk.Entry(h, textvariable=v_vault_key, width=5).pack(side="left", padx=4),
+            lbl(h, "（默认 Q，可留空）").pack(side="left"),
         ))
         row(f2, 1, "切物品分类", lambda h: (
-            ttk.Combobox(h, textvariable=v_cat_mode, values=list(SWITCH_MODE_LABELS), state="readonly", width=14).pack(side="left"),
-            lbl(h, " 快捷键(可留空)").pack(side="left"),
+            lbl(h, "快捷键 ").pack(side="left"),
             ttk.Entry(h, textvariable=v_cat_key, width=5).pack(side="left", padx=4),
+            lbl(h, "（默认 S，可留空）").pack(side="left"),
         ))
         row(f2, 2, "识图与上限", lambda h: (
             lbl(h, "阈值").pack(side="left"),
@@ -2248,16 +2307,16 @@ class MarathonSimpleApp:
                 return
 
             c = self.config
-            c.armory_switch_mode = SWITCH_MODE_LABELS[v_armory_sw.get()]
+            c.armory_switch_mode = "key"
             c.armory_switch_key = v_armory_key.get().strip()
             c.buy_action_mode = BUY_MODE_LABELS[v_buy_mode.get()]
             c.buy_key = v_buy_key.get().strip() or "f"
             c.buy_hold_sec = buy_hold
             c.buy_interval_sec = interval / 1000.0
             c.buy_menu_delay_sec = menu / 1000.0
-            c.vault_switch_mode = SWITCH_MODE_LABELS[v_vault_sw.get()]
+            c.vault_switch_mode = "key"
             c.vault_switch_key = v_vault_key.get().strip()
-            c.vault_category_mode = SWITCH_MODE_LABELS[v_cat_mode.get()]
+            c.vault_category_mode = "key"
             c.vault_category_key = v_cat_key.get().strip()
             c.vault_scan_mode = "vision"
             c.vision_threshold = max(0.65, min(0.97, thresh / 100.0))

@@ -1,0 +1,221 @@
+{
+  "disclaimer_accepted": false,
+  "tutorial_seen": false,
+  "mode": "full",
+  "preset_name": "近战战术手枪 / CE Tactical (50 信用点 → 100 经验)",
+  "rounds": 28,
+  "items_per_round": 47,
+  "credits_to_spend": 0,
+  "credit_reserve": 20000,
+  "last_credit_balance": 0,
+  "credit_ocr_top_left": {
+    "x": 432,
+    "y": 0,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "credit_ocr_bottom_right": {
+    "x": 694,
+    "y": 64,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "replay_speed": 4.5,
+  "replay_ui_delay_sec": 0.5,
+  "replay_scroll_settle_sec": 0.1,
+  "replay_scroll_step_sec": 0.02,
+  "auto_calc_max_buy": true,
+  "vault_used_slots": 370,
+  "vault_total_slots": 512,
+  "item_slot_size": 4,
+  "vault_reserve_slots": 0,
+  "max_buy_cap_per_round": 0,
+  "vault_cap_top_left": {
+    "x": 0,
+    "y": 0,
+    "enabled": true,
+    "client_width": 0,
+    "client_height": 0
+  },
+  "vault_cap_bottom_right": {
+    "x": 0,
+    "y": 0,
+    "enabled": true,
+    "client_width": 0,
+    "client_height": 0
+  },
+  "base_xp_per_item": 100,
+  "cost_per_item": 50,
+  "cost_unit": "信用点",
+  "traxus_bonus_pct": 50,
+  "armory_switch_mode": "key",
+  "armory_tab_point": {
+    "x": 0,
+    "y": 0,
+    "enabled": true,
+    "client_width": 0,
+    "client_height": 0
+  },
+  "armory_switch_key": "e",
+  "armory_item_point": {
+    "x": 906,
+    "y": 738,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "buy_action_mode": "menu_then_buy",
+  "buy_confirm_point": {
+    "x": 782,
+    "y": 785,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "buy_key": "f",
+  "buy_hold_sec": 0.75,
+  "buy_interval_sec": 0.0,
+  "buy_menu_delay_sec": 0.01,
+  "vault_switch_mode": "key",
+  "vault_tab_point": {
+    "x": 0,
+    "y": 0,
+    "enabled": true,
+    "client_width": 0,
+    "client_height": 0
+  },
+  "vault_switch_key": "q",
+  "vault_category_mode": "key",
+  "vault_category_point": {
+    "x": 1142,
+    "y": 318,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "vault_category_key": "s",
+  "vault_scan_mode": "vision",
+  "vault_search_top_left": {
+    "x": 1195,
+    "y": 198,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "vault_search_bottom_right": {
+    "x": 1841,
+    "y": 954,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "vault_scroll_point": {
+    "x": 1850,
+    "y": 290,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "template_path": "target_template.ppm",
+  "vision_threshold": 0.9,
+  "vision_grey_rarity_only": true,
+  "scroll_notches": 10,
+  "scroll_settle_ms": 50,
+  "scroll_limit": 16,
+  "drain_all_in_vault": true,
+  "max_drain_batches": 30,
+  "vault_grid": {
+    "top_left": {
+      "x": 0,
+      "y": 0,
+      "enabled": true,
+      "client_width": 0,
+      "client_height": 0
+    },
+    "bottom_right": {
+      "x": 0,
+      "y": 0,
+      "enabled": true,
+      "client_width": 0,
+      "client_height": 0
+    },
+    "cols": 4,
+    "rows": 3
+  },
+  "custom_vault_points": [],
+  "limit_scan_to_items_per_round": true,
+  "queue_item_key": "c",
+  "queue_key_hold_sec": 0.035,
+  "queue_hover_settle_sec": 0.04,
+  "queue_step_interval_sec": 0.055,
+  "converter_open_mode": "key",
+  "converter_icon_point": {
+    "x": 1022,
+    "y": 161,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "converter_open_key": "",
+  "converter_confirm_mode": "hold_key",
+  "converter_confirm_point": {
+    "x": 294,
+    "y": 862,
+    "enabled": true,
+    "client_width": 1920,
+    "client_height": 1080
+  },
+  "converter_confirm_key": "c",
+  "converter_hold_sec": 1.2,
+  "converter_exit_mode": "none",
+  "converter_exit_point": {
+    "x": 0,
+    "y": 0,
+    "enabled": false,
+    "client_width": 0,
+    "client_height": 0
+  },
+  "ui_switch_delay_sec": 0.5,
+  "converter_open_delay_sec": 0.35,
+  "after_convert_delay_sec": 0.85,
+  "mouse_move_duration_sec": 0.025,
+  "random_jitter_sec": 0.01,
+  "require_window_focus": true,
+  "window_title_keyword": "Marathon",
+  "enable_corner_failsafe": true,
+  "dry_run": false,
+  "scheme_profiles": {
+    "近战战术手枪 / CE Tactical (50 信用点 → 100 经验)": {
+      "armory_item_point": {
+        "x": 906,
+        "y": 738,
+        "enabled": true,
+        "client_width": 1920,
+        "client_height": 1080
+      },
+      "buy_confirm_point": {
+        "x": 782,
+        "y": 785,
+        "enabled": true,
+        "client_width": 1920,
+        "client_height": 1080
+      },
+      "vault_category_point": {
+        "x": 1142,
+        "y": 318,
+        "enabled": true,
+        "client_width": 1920,
+        "client_height": 1080
+      },
+      "template_path": "target_template.ppm",
+      "item_slot_size": 4,
+      "vision_grey_rarity_only": true,
+      "base_xp_per_item": 100,
+      "cost_per_item": 50,
+      "cost_unit": "信用点",
+      "traxus_bonus_pct": 50
+    }
+  }
+}
